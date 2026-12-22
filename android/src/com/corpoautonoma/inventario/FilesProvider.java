@@ -42,6 +42,7 @@ public class FilesProvider extends ContentProvider {
         String n = uri.getLastPathSegment();
         if (n != null && n.endsWith(".pdf")) return "application/pdf";
         if (n != null && n.endsWith(".json")) return "application/json";
+        if (n != null && n.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
         return "image/jpeg";
     }
 

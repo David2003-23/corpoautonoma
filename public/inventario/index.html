@@ -36,7 +36,7 @@
         <label class="field">
           <span>Código de barras</span>
           <div class="input-row">
-            <input id="fBarcode" inputmode="numeric" placeholder="Escanea o escribe el código" required />
+            <input id="fBarcode" inputmode="numeric" placeholder="Escanea o escribe el código" />
             <button type="button" class="icon-btn" data-scan="fBarcode" aria-label="Escanear código">
               <svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8v8M10 8v8M13 8v8M17 8v8"/></svg>
             </button>
@@ -67,6 +67,17 @@
           </label>
         </div>
         <p class="hint" id="marginHint"></p>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Valor por mayor <em class="opt">(opcional)</em></span>
+            <input id="fWholesale" class="money" inputmode="numeric" placeholder="$ 0" />
+          </label>
+          <label class="field">
+            <span>Valor por paquete/paca <em class="opt">(opcional)</em></span>
+            <input id="fPackValue" class="money" inputmode="numeric" placeholder="$ 0" />
+          </label>
+        </div>
 
         <div class="field">
           <span>Foto del producto</span>
@@ -129,9 +140,11 @@
               <div class="seg" role="radiogroup" aria-label="Unidad">
                 <label><input type="radio" name="invUnit" value="U" checked /><span>U</span></label>
                 <label><input type="radio" name="invUnit" value="Kg" /><span>Kg</span></label>
+                <label><input type="radio" name="invUnit" value="Paq" /><span>Paquete</span></label>
               </div>
             </div>
           </div>
+          <p class="hint" id="invPackHint"></p>
           <div class="grid-2">
             <label class="field">
               <span id="invCostLabel">Costo</span>
@@ -185,6 +198,20 @@
         <input type="file" id="restoreFile" hidden />
         <div class="progress" id="backupProgress" hidden><div></div></div>
         <p class="hint center" id="backupStatus"></p>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title">Importar productos desde Excel</h2>
+        <p class="text">Sube un archivo de Excel (.xlsx) o CSV con tus productos y precios. La app detecta las columnas sola y te muestra lo que encontró antes de guardar.</p>
+        <button class="btn primary block" id="importBtn">Elegir archivo de Excel</button>
+        <input type="file" id="importFile" hidden />
+        <div class="grid-2">
+          <button class="btn ghost" id="templateBtn">Descargar plantilla</button>
+          <button class="btn ghost" id="exportXlsBtn">Exportar mis productos</button>
+        </div>
+        <div id="importPreview" hidden></div>
+        <div class="progress" id="importProgress" hidden><div></div></div>
+        <p class="hint center" id="importStatus"></p>
       </div>
 
       <div class="card">
@@ -250,6 +277,8 @@
   <script src="vendor/html5-qrcode.min.js" defer></script>
   <script src="vendor/jspdf.umd.min.js" defer></script>
   <script src="vendor/jspdf.plugin.autotable.min.js" defer></script>
+  <script src="vendor/read-excel-file.min.js" defer></script>
+  <script src="vendor/write-excel-file.min.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>

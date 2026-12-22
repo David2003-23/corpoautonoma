@@ -1,5 +1,5 @@
 // Service worker: permite usar la app sin conexión.
-const CACHE = "inventario-v2";
+const CACHE = "inventario-v3";
 const ASSETS = [
   "./",
   "./index.html",
@@ -12,6 +12,8 @@ const ASSETS = [
   "./vendor/html5-qrcode.min.js",
   "./vendor/jspdf.umd.min.js",
   "./vendor/jspdf.plugin.autotable.min.js",
+  "./vendor/read-excel-file.min.js",
+  "./vendor/write-excel-file.min.js",
 ];
 
 self.addEventListener("install", (e) => {

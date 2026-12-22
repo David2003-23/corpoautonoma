@@ -13,10 +13,25 @@
   const fmtMoney = (v) => money.format(Number(v) || 0);
   const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
   const round3 = (v) => Math.round((Number(v) || 0) * 1000) / 1000;
-  const fmtQty = (q, unit) => `${numQty.format(round3(q))} ${unit === "Kg" ? "Kg" : "U"}`;
+  /** Unidad de conteo: U (unidad), Kg (kilogramo) o Paq (paquete/paca). */
+  const UNIT_LABEL = { U: "U", Kg: "Kg", Paq: "Paq" };
+  const fmtQty = (q, unit) => `${numQty.format(round3(q))} ${UNIT_LABEL[unit] || "U"}`;
   const qtyInputValue = (q) => numQty.format(round3(q)).replace(/\./g, "");
+  /** Unidad de venta del producto (U o Kg). */
   const unitOf = (x) => (x && x.unit === "Kg" ? "Kg" : "U");
+  /** Unidad de una fila del inventario (U, Kg o Paq). */
+  const rowUnit = (r) => (r && (r.unit === "Kg" || r.unit === "Paq") ? r.unit : "U");
   const perUnit = (unit) => (unit === "Kg" ? "por Kg" : "por unidad");
+  /** Valor por paquete/paca registrado en el producto (se usa al contar por paquetes). */
+  const packCostOf = (p) => (p?.packValue > 0 ? p.packValue : 0);
+  const hasPack = (p) => packCostOf(p) > 0;
+  /** Costo según la unidad con la que se cuenta en el inventario. */
+  const costFor = (p, unit) => (unit === "Paq" ? packCostOf(p) : p?.cost || 0);
+  const rowId = (barcode, unit) => `${barcode}|${unit}`;
+  // Productos sin código de barras (importados o a granel) reciben un código interno "SC-0001"
+  const isNoCode = (code) => /^SC-\d+$/.test(code || "");
+  const codeLabel = (code) => (isNoCode(code) ? `Sin código (${code})` : code);
+  const codeHtml = (code) => (isNoCode(code) ? `<span class="code-none">Sin código</span>` : esc(code));
 
   /** Convierte "12.500" o "12500" en 12500 (pesos enteros). */
   const parseMoney = (s) => Number(String(s ?? "").replace(/\D/g, "")) || 0;
@@ -95,11 +110,24 @@
   let dbPromise;
   function db() {
     return (dbPromise ||= new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => {
+      const req = indexedDB.open(DB_NAME, 2);
+      req.onupgradeneeded = (ev) => {
         const d = req.result;
+        const t = req.transaction;
         if (!d.objectStoreNames.contains("products")) d.createObjectStore("products", { keyPath: "barcode" });
-        if (!d.objectStoreNames.contains("inventory")) d.createObjectStore("inventory", { keyPath: "barcode" });
+        if (!d.objectStoreNames.contains("inventory")) {
+          d.createObjectStore("inventory", { keyPath: "id" });
+        } else if (ev.oldVersion < 2) {
+          // v1 → v2: el inventario pasa a identificarse por código + unidad,
+          // para poder contar el mismo producto por unidades y por paquetes.
+          const get = t.objectStore("inventory").getAll();
+          get.onsuccess = () => {
+            const rows = get.result || [];
+            d.deleteObjectStore("inventory");
+            const inv = d.createObjectStore("inventory", { keyPath: "id" });
+            rows.forEach((r) => inv.put({ ...r, unit: rowUnit(r), id: rowId(r.barcode, rowUnit(r)) }));
+          };
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -118,7 +146,7 @@
       t.onabort = () => reject(t.error);
     });
   }
-  const store = (name) => ({
+  const store = (name, key = "barcode") => ({
     get: (k) => tx(name, "readonly", (s) => s.get(k)),
     all: () => tx(name, "readonly", (s) => s.getAll()),
     keys: () => tx(name, "readonly", (s) => s.getAllKeys()),
@@ -127,10 +155,12 @@
     putMany: (list) => tx(name, "readwrite", (s) => { list.forEach((v) => s.put(v)); }),
     del: (k) => tx(name, "readwrite", (s) => s.delete(k)),
     clear: () => tx(name, "readwrite", (s) => s.clear()),
-    replace: (oldKey, v) => tx(name, "readwrite", (s) => { if (oldKey !== v.barcode) s.delete(oldKey); return s.put(v); }),
+    replace: (oldKey, v) => tx(name, "readwrite", (s) => { if (oldKey !== v[key]) s.delete(oldKey); return s.put(v); }),
   });
   const Products = store("products");
-  const Inventory = store("inventory");
+  const Inventory = store("inventory", "id");
+  /** Filas del inventario de un producto (puede tener una por U, Kg y Paq). */
+  const rowsOf = async (barcode) => (await Inventory.all()).filter((r) => r.barcode === barcode);
 
   // Pedir almacenamiento persistente para que el navegador no borre los datos.
   navigator.storage?.persist?.().catch(() => {});
@@ -141,7 +171,7 @@
     if (productIndex) return productIndex;
     const all = await Products.all();
     productIndex = all
-      .map((p) => ({ barcode: p.barcode, name: p.name, n: norm(p.name), cost: p.cost, price: p.price, unit: unitOf(p) }))
+      .map((p) => ({ barcode: p.barcode, name: p.name, n: norm(p.name), cost: p.cost, price: p.price, unit: unitOf(p), pack: hasPack(p) }))
       .sort((a, b) => a.name.localeCompare(b.name, "es"));
     return productIndex;
   }
@@ -397,7 +427,7 @@
         suggestBox.innerHTML = results.length
           ? results.map((p) => `<li><button type="button" data-pick="${esc(p.barcode)}">
               <span class="s-name">${highlight(p.name, q)}</span>
-              <span class="muted">${esc(p.barcode)} · ${fmtMoney(p.cost)} ${perUnit(p.unit)}</span>
+              <span class="muted">${isNoCode(p.barcode) ? "Sin código" : esc(p.barcode)} · ${fmtMoney(p.cost)} ${perUnit(p.unit)}${p.pack ? " · tiene paquete" : ""}</span>
             </button></li>`).join("")
           : `<li class="s-empty">Ningún producto coincide con “${esc(q)}”</li>`;
         suggestBox.addEventListener("click", (e) => {
@@ -514,6 +544,8 @@
     setRadio("fUnit", unitOf(p));
     setMoneyInput($("fCost"), p.cost);
     setMoneyInput($("fPrice"), p.price);
+    setMoneyInput($("fWholesale"), p.wholesale || null);
+    setMoneyInput($("fPackValue"), p.packValue || null);
     setPhoto(p.photo);
     updateUnitLabels();
     $("editBanner").hidden = false;
@@ -552,17 +584,22 @@
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const barcode = cleanCode($("fBarcode").value);
+    let barcode = cleanCode($("fBarcode").value);
     const name = $("fName").value.trim();
     const cost = parseMoney($("fCost").value);
     const price = parseMoney($("fPrice").value);
     const unit = getRadio("fUnit");
-    const checks = [[$("fBarcode"), !!barcode], [$("fName"), !!name], [$("fCost"), $("fCost").value.trim() !== ""], [$("fPrice"), $("fPrice").value.trim() !== ""]];
+    const checks = [[$("fName"), !!name], [$("fCost"), $("fCost").value.trim() !== ""], [$("fPrice"), $("fPrice").value.trim() !== ""]];
     let firstBad = null;
     checks.forEach(([el, ok]) => { el.classList.toggle("invalid", !ok); if (!ok && !firstBad) firstBad = el; });
     if (firstBad) { firstBad.focus(); return toast("Completa los campos marcados", "err"); }
 
     const editing = $("editingId").value;
+    if (!barcode) {
+      const ok = await confirmDialog("Este producto no tiene código de barras. ¿Guardarlo sin código? Podrás encontrarlo buscando por el nombre.", "Guardar sin código");
+      if (!ok) { $("fBarcode").focus(); return; }
+      barcode = isNoCode(editing) ? editing : await nextNoCode();
+    }
     if (barcode !== editing && (await Products.get(barcode))) {
       $("fBarcode").classList.add("invalid");
       return toast("Ya existe un producto con ese código", "err");
@@ -571,6 +608,8 @@
     const prev = editing ? await Products.get(editing) : null;
     const product = {
       barcode, name, cost, price, unit,
+      wholesale: parseMoney($("fWholesale").value) || null,
+      packValue: parseMoney($("fPackValue").value) || null,
       photo: currentPhoto,
       createdAt: prev?.createdAt || Date.now(),
       updatedAt: Date.now(),
@@ -578,10 +617,7 @@
     try {
       await Products.replace(editing || barcode, product);
       // Si el producto está en el inventario en curso, actualizar nombre/costo/código
-      if (editing) {
-        const row = await Inventory.get(editing);
-        if (row) await Inventory.replace(editing, { ...row, barcode, name, cost });
-      }
+      if (editing) await syncInventory(editing, product);
     } catch (err) {
       console.error(err);
       return toast("No se pudo guardar. ¿Memoria llena?", "err");
@@ -594,6 +630,23 @@
   });
 
   form.querySelectorAll("input").forEach((i) => i.addEventListener("input", () => i.classList.remove("invalid")));
+
+  /** Siguiente código interno libre para productos sin código de barras. */
+  async function nextNoCode() {
+    let max = 0;
+    (await Products.keys()).forEach((k) => { const m = /^SC-(\d+)$/.exec(k); if (m) max = Math.max(max, Number(m[1])); });
+    return `SC-${String(max + 1).padStart(4, "0")}`;
+  }
+
+  /** Actualiza las filas del inventario de un producto editado (nombre, código y costos). */
+  async function syncInventory(oldCode, p) {
+    const rows = await rowsOf(oldCode);
+    for (const r of rows) {
+      const unit = rowUnit(r);
+      const updated = { ...r, barcode: p.barcode, name: p.name, cost: costFor(p, unit) || r.cost, id: rowId(p.barcode, unit) };
+      await Inventory.replace(r.id, updated);
+    }
+  }
 
   async function deleteProduct(barcode) {
     const p = await Products.get(barcode);
@@ -629,11 +682,13 @@
       ${thumb(p)}
       <div>
         <h3>${esc(p.name)}</h3>
-        <span class="muted">${esc(p.barcode)} · se vende por ${unit === "Kg" ? "kilogramo" : "unidad"}</span>
+        <span class="muted">${codeHtml(p.barcode)} · se vende por ${unit === "Kg" ? "kilogramo" : "unidad"}</span>
         <dl class="kv">
           <dt>Costo</dt><dd>${fmtMoney(p.cost)}${unit === "Kg" ? " /Kg" : ""}</dd>
           <dt>Venta</dt><dd>${fmtMoney(p.price)}${unit === "Kg" ? " /Kg" : ""}</dd>
           <dt>Ganancia</dt><dd>${fmtMoney(gain)}${p.cost ? ` · ${num.format(round2((gain / p.cost) * 100))} %` : ""}</dd>
+          ${p.wholesale ? `<dt>Por mayor</dt><dd>${fmtMoney(p.wholesale)}</dd>` : ""}
+          ${p.packValue ? `<dt>Por paquete/paca</dt><dd>${fmtMoney(p.packValue)}</dd>` : ""}
         </dl>
       </div>
       <div class="row-actions">
@@ -684,8 +739,8 @@
           ${thumb(p, "sm")}
           <div class="info">
             <div class="name">${esc(p.name)}</div>
-            <div class="muted">${esc(p.barcode)}${unitOf(p) === "Kg" ? " · por Kg" : ""}</div>
-            <div class="muted">Costo ${fmtMoney(p.cost)} · Venta ${fmtMoney(p.price)}</div>
+            <div class="muted">${codeHtml(p.barcode)}${unitOf(p) === "Kg" ? " · por Kg" : ""}</div>
+            <div class="muted">Costo ${fmtMoney(p.cost)} · Venta ${fmtMoney(p.price)}${p.wholesale ? ` · Mayor ${fmtMoney(p.wholesale)}` : ""}${p.packValue ? ` · Paquete ${fmtMoney(p.packValue)}` : ""}</div>
           </div>
           <div class="mini-actions">
             <button data-edit="${esc(p.barcode)}" aria-label="Editar">${ICON_EDIT}</button>
@@ -718,13 +773,20 @@
   function updateCurrentTotal() {
     if (!invProduct) return;
     const qty = parseQty($("invQty").value);
-    $("invTotal").value = fmtMoney(round2(invProduct.cost * qty));
+    $("invTotal").value = fmtMoney(round2(costFor(invProduct, getRadio("invUnit")) * qty));
   }
-  function updateInvCostLabel() {
-    $("invCostLabel").textContent = getRadio("invUnit") === "Kg" ? "Costo por Kg" : "Costo por unidad";
+  /** Ajusta etiquetas y costo según la unidad elegida (U, Kg o Paquete). */
+  function updateInvUnitUI() {
+    const unit = getRadio("invUnit");
+    const p = invProduct;
+    $("invCostLabel").textContent = unit === "Kg" ? "Costo por Kg" : unit === "Paq" ? "Valor por paquete" : "Costo por unidad";
+    if (!p) return;
+    $("invCost").value = fmtMoney(costFor(p, unit));
+    $("invPackHint").textContent = hasPack(p) ? "" : "Este producto no tiene valor por paquete/paca. Puedes agregarlo en Editar.";
+    updateCurrentTotal();
   }
   document.querySelectorAll('input[name="invUnit"]').forEach((r) => r.addEventListener("change", () => {
-    updateInvCostLabel();
+    updateInvUnitUI();
     $("invQty").focus();
   }));
 
@@ -732,16 +794,21 @@
     closeSuggest();
     invProduct = p;
     $("invName").textContent = p.name;
-    const existing = await Inventory.get(p.barcode);
-    const unit = existing ? unitOf(existing) : unitOf(p);
+    const rows = await rowsOf(p.barcode);
+    // Paquete solo se puede elegir si el producto tiene paquete registrado
+    const paq = document.querySelector('input[name="invUnit"][value="Paq"]');
+    paq.disabled = !hasPack(p);
+    const last = rows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    let unit = last ? rowUnit(last) : unitOf(p);
+    if (unit === "Paq" && !hasPack(p)) unit = unitOf(p);
     setRadio("invUnit", unit);
-    updateInvCostLabel();
-    $("invCode").textContent = existing ? `${p.barcode} · ya contado: ${fmtQty(existing.qty, unitOf(existing))}` : p.barcode;
-    $("invCost").value = fmtMoney(p.cost);
+    const counted = rows.map((r) => fmtQty(r.qty, rowUnit(r))).join(" · ");
+    $("invCode").textContent = `${codeLabel(p.barcode)}${counted ? ` · ya contado: ${counted}` : ""}`;
     $("invQty").value = "";
     $("invQty").classList.remove("invalid");
     $("invTotal").value = fmtMoney(0);
     $("invCurrent").hidden = false;
+    updateInvUnitUI();
     $("invQty").focus();
   }
 
@@ -763,36 +830,38 @@
     const qty = parseQty($("invQty").value);
     if (!qty) { $("invQty").classList.add("invalid"); $("invQty").focus(); return toast("Escribe la cantidad", "err"); }
     const unit = getRadio("invUnit");
-    const existing = await Inventory.get(invProduct.barcode);
+    const p = invProduct;
+    const id = rowId(p.barcode, unit);
+    const existing = await Inventory.get(id);
+    const base = { name: p.name, cost: costFor(p, unit), unit, updatedAt: Date.now() };
     const row = existing
-      ? { ...existing, name: invProduct.name, cost: invProduct.cost, qty: round3(existing.qty + qty), unit, updatedAt: Date.now() }
-      : { barcode: invProduct.barcode, name: invProduct.name, cost: invProduct.cost, qty: round3(qty), unit, addedAt: Date.now(), updatedAt: Date.now() };
+      ? { ...existing, ...base, qty: round3(existing.qty + qty) }
+      : { id, barcode: p.barcode, ...base, qty: round3(qty), addedAt: Date.now() };
     await Inventory.put(row);
-    // Recordar la unidad en el producto para la próxima vez
-    if (unitOf(invProduct) !== unit) {
-      await Products.put({ ...invProduct, unit });
+    // Recordar U/Kg en el producto para la próxima vez (el paquete no cambia la unidad de venta)
+    if (unit !== "Paq" && unitOf(p) !== unit) {
+      await Products.put({ ...p, unit });
       invalidateIndex();
     }
-    toast(existing ? `Se sumaron ${fmtQty(qty, unit)} a ${row.name}` : `${row.name} agregado`, "ok");
-    const code = invProduct.barcode;
+    toast(existing ? `Se sumaron ${fmtQty(qty, unit)} a ${row.name}` : `${row.name}: ${fmtQty(qty, unit)} agregado`, "ok");
     invProduct = null;
     $("invCurrent").hidden = true;
     $("iBarcode").value = "";
-    await renderInventory(code);
+    await renderInventory(id);
     $("iBarcode").focus();
   }
 
   function summarize(rows) {
     let grand = 0;
-    let u = 0;
-    let kg = 0;
+    const t = { U: 0, Kg: 0, Paq: 0 };
     rows.forEach((r) => {
       grand += r.cost * r.qty;
-      if (unitOf(r) === "Kg") kg += r.qty; else u += r.qty;
+      t[rowUnit(r)] += r.qty;
     });
     const parts = [];
-    if (u || !kg) parts.push(fmtQty(u, "U"));
-    if (kg) parts.push(fmtQty(kg, "Kg"));
+    if (t.U || (!t.Kg && !t.Paq)) parts.push(fmtQty(t.U, "U"));
+    if (t.Kg) parts.push(fmtQty(t.Kg, "Kg"));
+    if (t.Paq) parts.push(fmtQty(t.Paq, "Paq"));
     return { grand: round2(grand), units: parts.join(" · ") };
   }
   function renderSummary(rows) {
@@ -801,25 +870,26 @@
     $("invItems").textContent = num.format(rows.length);
     $("invUnits").textContent = s.units;
   }
+  const costCaption = (r) => (rowUnit(r) === "Kg" ? "Costo /Kg" : rowUnit(r) === "Paq" ? "Valor /paquete" : "Costo");
 
-  async function renderInventory(flashCode) {
+  async function renderInventory(flashId) {
     const rows = (await Inventory.all()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     renderSummary(rows);
     $("invList").innerHTML = rows.length
-      ? rows.map((r) => `<li data-row="${esc(r.barcode)}" class="${r.barcode === flashCode ? "flash" : ""}">
+      ? rows.map((r) => `<li data-row="${esc(r.id)}" class="${r.id === flashId ? "flash" : ""}">
           <div class="inv-row-head">
-            <div><div class="name">${esc(r.name)}</div><div class="muted">${esc(r.barcode)}</div></div>
-            <div class="mini-actions"><button class="del" data-invdel="${esc(r.barcode)}" aria-label="Quitar">${ICON_DEL}</button></div>
+            <div><div class="name">${esc(r.name)}</div><div class="muted">${codeHtml(r.barcode)}</div></div>
+            <div class="mini-actions"><button class="del" data-invdel="${esc(r.id)}" aria-label="Quitar">${ICON_DEL}</button></div>
           </div>
           <div class="inv-row-nums">
-            <div class="field"><span>Costo${unitOf(r) === "Kg" ? " /Kg" : ""}</span><div>${fmtMoney(r.cost)}</div></div>
+            <div class="field"><span class="cost-cap">${costCaption(r)}</span><div class="cost-val">${fmtMoney(r.cost)}</div></div>
             <label class="field"><span>Cantidad</span>
               <span class="qty-wrap">
-                <input data-invqty="${esc(r.barcode)}" inputmode="decimal" value="${qtyInputValue(r.qty)}" />
-                <button type="button" class="unit-btn" data-invunit="${esc(r.barcode)}" aria-label="Cambiar unidad">${unitOf(r)}</button>
+                <input data-invqty="${esc(r.id)}" inputmode="decimal" value="${qtyInputValue(r.qty)}" />
+                <button type="button" class="unit-btn" data-invunit="${esc(r.id)}" aria-label="Cambiar unidad">${UNIT_LABEL[rowUnit(r)]}</button>
               </span>
             </label>
-            <div class="total" data-invtotal="${esc(r.barcode)}">${fmtMoney(round2(r.cost * r.qty))}</div>
+            <div class="total" data-invtotal="${esc(r.id)}">${fmtMoney(round2(r.cost * r.qty))}</div>
           </div>
         </li>`).join("")
       : `<li class="empty card">Escanea o busca un producto para comenzar el inventario</li>`;
@@ -828,35 +898,39 @@
 
   // Edición directa de cantidades en la lista
   $("invList").addEventListener("input", async (e) => {
-    const code = e.target.dataset.invqty;
-    if (!code) return;
-    const row = await Inventory.get(code);
+    const id = e.target.dataset.invqty;
+    if (!id) return;
+    const row = await Inventory.get(id);
     if (!row) return;
     const qty = parseQty(e.target.value);
     e.target.classList.toggle("invalid", !qty);
     row.qty = round3(qty);
     await Inventory.put(row);
-    document.querySelector(`[data-invtotal="${CSS.escape(code)}"]`).textContent = fmtMoney(round2(row.cost * row.qty));
+    document.querySelector(`[data-invtotal="${CSS.escape(id)}"]`).textContent = fmtMoney(round2(row.cost * row.qty));
     renderSummary(await Inventory.all());
   });
   $("invList").addEventListener("click", async (e) => {
     const unitBtn = e.target.closest("[data-invunit]");
     if (unitBtn) {
       e.preventDefault();
+      // Cambiar la unidad de la fila: U → Kg → Paquete (si el producto tiene) → U
       const row = await Inventory.get(unitBtn.dataset.invunit);
       if (!row) return;
-      row.unit = unitOf(row) === "Kg" ? "U" : "Kg";
-      await Inventory.put(row);
-      unitBtn.textContent = row.unit;
-      unitBtn.closest("li").querySelector(".field > span").textContent = row.unit === "Kg" ? "Costo /Kg" : "Costo";
-      renderSummary(await Inventory.all());
+      const p = await Products.get(row.barcode);
+      const order = ["U", "Kg"].concat(hasPack(p) ? ["Paq"] : []);
+      const next = order[(order.indexOf(rowUnit(row)) + 1) % order.length];
+      if (next === rowUnit(row)) return;
+      const newId = rowId(row.barcode, next);
+      if (await Inventory.get(newId)) return toast(`Este producto ya tiene otra fila en ${UNIT_LABEL[next]}. Edita esa cantidad.`, "err");
+      await Inventory.replace(row.id, { ...row, id: newId, unit: next, cost: p ? costFor(p, next) : row.cost, updatedAt: Date.now() });
+      renderInventory(newId);
       return;
     }
     const b = e.target.closest("[data-invdel]");
     if (!b) return;
     const row = await Inventory.get(b.dataset.invdel);
-    if (row && (await confirmDialog(`¿Quitar "${row.name}" del inventario?`, "Quitar"))) {
-      await Inventory.del(row.barcode);
+    if (row && (await confirmDialog(`¿Quitar "${row.name}" (${fmtQty(row.qty, rowUnit(row))}) del inventario?`, "Quitar"))) {
+      await Inventory.del(row.id);
       renderInventory();
     }
   });
@@ -886,7 +960,7 @@
   // ---------------------------------------------------------------------------
   $("invPdf").addEventListener("click", async () => {
     if (!window.jspdf) return toast("El generador de PDF aún se está cargando", "err");
-    const rows = (await Inventory.all()).sort((a, b) => a.name.localeCompare(b.name, "es"));
+    const rows = (await Inventory.all()).sort((a, b) => a.name.localeCompare(b.name, "es") || rowUnit(a).localeCompare(rowUnit(b)));
     if (!rows.length) return toast("No hay productos en el inventario", "err");
 
     const { jsPDF } = window.jspdf;
@@ -895,8 +969,9 @@
     const dateStr = now.toLocaleString("es-CO", { dateStyle: "long", timeStyle: "short" });
     const green = [100, 162, 131];
     const s = summarize(rows);
+    const unitText = (r) => rowUnit(r);
     const body = rows.map((r, i) => [
-      i + 1, r.barcode, r.name, fmtMoney(r.cost), numQty.format(round3(r.qty)), unitOf(r), fmtMoney(round2(r.cost * r.qty)),
+      i + 1, isNoCode(r.barcode) ? "Sin código" : r.barcode, r.name, fmtMoney(r.cost), numQty.format(round3(r.qty)), unitText(r), fmtMoney(round2(r.cost * r.qty)),
     ]);
 
     doc.setFont("helvetica", "bold");
@@ -907,7 +982,7 @@
     doc.setFontSize(10);
     doc.setTextColor(122, 140, 131);
     doc.text(`Generado: ${dateStr}`, 40, 68);
-    doc.text(`${rows.length} productos · ${s.units}`, 40, 82);
+    doc.text(`${rows.length} registros · ${s.units}`, 40, 82);
 
     doc.autoTable({
       startY: 98,
@@ -921,10 +996,10 @@
       alternateRowStyles: { fillColor: [248, 252, 250] },
       columnStyles: {
         0: { halign: "center", cellWidth: 24 },
-        1: { cellWidth: 88 },
+        1: { cellWidth: 82 },
         3: { halign: "right", cellWidth: 70 },
-        4: { halign: "right", cellWidth: 54 },
-        5: { halign: "center", cellWidth: 44 },
+        4: { halign: "right", cellWidth: 52 },
+        5: { halign: "center", cellWidth: 52 },
         6: { halign: "right", cellWidth: 80 },
       },
       showFoot: "lastPage",
@@ -1060,7 +1135,7 @@
     try {
       const keys = await Products.keys();
       const inv = await Inventory.all();
-      const parts = [JSON.stringify({ type: "header", app: BACKUP_APP, version: 2, createdAt: new Date().toISOString(), products: keys.length, inventory: inv.length }) + "\n"];
+      const parts = [JSON.stringify({ type: "header", app: BACKUP_APP, version: 3, createdAt: new Date().toISOString(), products: keys.length, inventory: inv.length }) + "\n"];
       setProgress(0, "Preparando copia…");
       let i = 0;
       for (const k of keys) {
@@ -1148,6 +1223,9 @@
           }
         } else if (type === "inventory" && data.barcode) {
           await flush();
+          // Copias de versiones anteriores no traen "id": se calcula con código + unidad
+          data.unit = rowUnit(data);
+          data.id = rowId(data.barcode, data.unit);
           await Inventory.put(data);
           nInv++;
         }
@@ -1172,6 +1250,421 @@
   });
 
   // ---------------------------------------------------------------------------
+  // Importar / exportar productos con Excel
+  // ---------------------------------------------------------------------------
+  const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  const FIELDS = [
+    { key: "barcode", label: "Código de barras", type: "code" },
+    { key: "name", label: "Nombre del producto", type: "text", req: true },
+    { key: "unit", label: "Se vende por (U/Kg)", type: "unit" },
+    { key: "cost", label: "Costo por unidad", type: "money" },
+    { key: "price", label: "Valor de venta", type: "money" },
+    { key: "wholesale", label: "Valor por mayor", type: "money" },
+    { key: "packValue", label: "Valor por paquete/paca", type: "money" },
+  ];
+  const colLetter = (i) => { let s = ""; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+  const cellText = (v) => (v == null ? "" : v instanceof Date ? v.toLocaleDateString("es-CO") : String(v).trim());
+  const isEmpty = (v) => cellText(v) === "";
+
+  /** Reconoce a qué campo corresponde el título de una columna. */
+  function classifyHeader(text) {
+    const n = norm(text).replace(/[^a-z0-9/ ]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!n) return null;
+    const pack = /\b(paquete|paq|paca|pacas|caja|cajas|bulto|fardo|display|six|docena)\b/.test(n) || /\bpaquet/.test(n);
+    const cost = /\b(costo|cost|compra)\b/.test(n);
+    const sale = /\b(venta|vta|precio|pvp|valor|detal)\b/.test(n);
+    if (/\b(codigo|cod|barras|ean|upc|sku|referencia|ref)\b/.test(n)) return "barcode";
+    if (/se vende|unidad de medida|\bmedida\b|u\/kg|^unidad$|^um$|^und$/.test(n)) return "unit";
+    if (/\bmayor|mayorista|al por mayor/.test(n)) return "wholesale";
+    if (pack && (cost || sale || /\b(valor|por|x)\b/.test(n))) return "packValue";
+    if (cost) return "cost";
+    if (sale) return "price";
+    if (/\b(nombre|producto|productos|descripcion|articulo|item)\b/.test(n)) return "name";
+    return null;
+  }
+
+  /** Convierte "1.562", "$ 12.500", "2,5" o 1562 en número; texto como "oferta 3944" → null. */
+  function parseNumberCell(v) {
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    let t = cellText(v).replace(/cop|\$|\s/gi, "");
+    if (!t || !/^-?[\d.,]+$/.test(t)) return null;
+    const lastDot = t.lastIndexOf("."), lastComma = t.lastIndexOf(",");
+    if (lastDot >= 0 && lastComma >= 0) {
+      t = lastComma > lastDot ? t.replace(/\./g, "").replace(",", ".") : t.replace(/,/g, "");
+    } else if (lastDot >= 0) {
+      t = /^-?\d{1,3}(\.\d{3})+$/.test(t) ? t.replace(/\./g, "") : t;
+    } else if (lastComma >= 0) {
+      t = /^-?\d{1,3}(,\d{3})+$/.test(t) ? t.replace(/,/g, "") : t.replace(",", ".");
+    }
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  const looksNumeric = (v) => !isEmpty(v) && parseNumberCell(v) !== null;
+
+  /** Elige la fila de títulos: la que más columnas reconoce y va seguida de datos. */
+  function detectHeaderRow(rows) {
+    let best = -1, bestScore = 0;
+    const limit = Math.min(rows.length, 30);
+    for (let i = 0; i < limit; i++) {
+      const fields = new Set((rows[i] || []).map(classifyHeader).filter(Boolean));
+      if (!fields.size) continue;
+      let score = fields.size;
+      // Bonificación si las siguientes filas con contenido parecen datos (texto + números)
+      let seen = 0;
+      for (let j = i + 1; j < rows.length && seen < 3; j++) {
+        const r = rows[j] || [];
+        if (r.every(isEmpty)) continue;
+        seen++;
+        if (r.some(looksNumeric) && r.some((v) => !isEmpty(v) && !looksNumeric(v))) { score += 2; break; }
+        if (new Set(r.map(classifyHeader).filter(Boolean)).size >= 2) break; // otra fila de títulos
+      }
+      if (score >= bestScore) { best = i; bestScore = score; }
+    }
+    return best;
+  }
+
+  /** Propone qué columna corresponde a cada campo. */
+  function autoMap(rows, headerRow) {
+    const header = headerRow >= 0 ? rows[headerRow] || [] : [];
+    const map = {};
+    header.forEach((h, c) => {
+      const f = classifyHeader(h);
+      if (f && map[f] == null) map[f] = c;
+    });
+    if (map.name == null) {
+      // Sin título de nombre: la columna con más textos (no números) en los datos
+      const used = new Set(Object.values(map));
+      const counts = {};
+      rows.slice(headerRow + 1, headerRow + 201).forEach((r) => (r || []).forEach((v, c) => {
+        if (!used.has(c) && !isEmpty(v) && !looksNumeric(v)) counts[c] = (counts[c] || 0) + 1;
+      }));
+      const bestCol = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+      if (bestCol) map.name = Number(bestCol[0]);
+    }
+    return map;
+  }
+
+  /** Convierte las filas del archivo en productos según el mapeo de columnas. */
+  function rowsToProducts(rows, headerRow, map) {
+    const out = [];
+    let skipped = 0, ignored = 0;
+    for (let i = headerRow + 1; i < rows.length; i++) {
+      const r = rows[i] || [];
+      if (r.every(isEmpty)) continue;
+      const name = map.name != null ? cellText(r[map.name]).replace(/\s+/g, " ") : "";
+      // Omitir filas sin nombre, totales y títulos repetidos (fila con 2 o más títulos reconocidos)
+      const repeatedHeader = new Set(r.map(classifyHeader).filter(Boolean)).size >= 2;
+      if (!name || looksNumeric(name) || /^total(es)?\b/i.test(name) || repeatedHeader) { if (!repeatedHeader) skipped++; continue; }
+      const p = { name, _row: i + 1 };
+      for (const f of FIELDS) {
+        if (f.key === "name" || map[f.key] == null) continue;
+        const v = r[map[f.key]];
+        if (isEmpty(v)) continue;
+        if (f.type === "code") {
+          p.barcode = typeof v === "number" ? String(Math.round(v)) : cellText(v).replace(/\.0+$/, "");
+        } else if (f.type === "unit") {
+          const u = norm(v);
+          p.unit = /kg|kilo/.test(u) ? "Kg" : /^(u|un|und|unid|unidad|unidades)\b/.test(u) ? "U" : undefined;
+        } else {
+          const n = parseNumberCell(v);
+          if (n === null || n < 0) { ignored++; continue; }
+          p[f.key] = f.type === "int" ? Math.round(n) || undefined : round2(n);
+        }
+      }
+      out.push(p);
+    }
+    return { products: out, skipped, ignored };
+  }
+
+  /** Lee el archivo (xlsx o csv) y devuelve sus hojas como listas de filas. */
+  async function readSpreadsheet(file) {
+    const name = (file.name || "").toLowerCase();
+    if (name.endsWith(".csv") || name.endsWith(".txt") || file.type === "text/csv") {
+      const text = await file.text();
+      const first = text.split(/\r?\n/)[0] || "";
+      const delim = [";", ",", "\t"].sort((a, b) => first.split(b).length - first.split(a).length)[0];
+      const rows = [];
+      let row = [], cell = "", q = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (q) {
+          if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+          else if (ch === '"') q = false;
+          else cell += ch;
+        } else if (ch === '"') q = true;
+        else if (ch === delim) { row.push(cell); cell = ""; }
+        else if (ch === "\n" || ch === "\r") {
+          if (ch === "\r" && text[i + 1] === "\n") i++;
+          row.push(cell); rows.push(row); row = []; cell = "";
+        } else cell += ch;
+      }
+      if (cell || row.length) { row.push(cell); rows.push(row); }
+      return [{ sheet: file.name, data: rows }];
+    }
+    if (name.endsWith(".xls")) throw new Error("xls");
+    if (!window.readXlsxFile) throw new Error("lib");
+    return await window.readXlsxFile(file);
+  }
+
+  let importState = null;
+
+  function renderImportPreview() {
+    const st = importState;
+    const box = $("importPreview");
+    if (!st) { box.hidden = true; box.innerHTML = ""; return; }
+    const rows = st.sheets[st.sheetIndex].data;
+    const { products, skipped, ignored } = rowsToProducts(rows, st.headerRow, st.map);
+    st.products = products;
+    const index = st.index;
+    const byCode = new Map(index.map((p) => [p.barcode, p]));
+    const byName = new Map(index.map((p) => [p.n, p]));
+    let created = 0, updated = 0;
+    products.forEach((p) => ((p.barcode && byCode.has(p.barcode)) || byName.has(norm(p.name)) ? updated++ : created++));
+    const noCost = products.filter((p) => p.cost == null && p.packValue == null).length;
+    const noCode = products.filter((p) => !p.barcode).length;
+
+    const maxCols = Math.max(0, ...rows.slice(0, 300).map((r) => (r || []).length));
+    const header = st.headerRow >= 0 ? rows[st.headerRow] || [] : [];
+    const sample = (c) => { for (let i = st.headerRow + 1; i < Math.min(rows.length, st.headerRow + 40); i++) { const v = (rows[i] || [])[c]; if (!isEmpty(v)) return cellText(v).slice(0, 18); } return ""; };
+    const colOptions = Array.from({ length: maxCols }, (_, c) => {
+      const h = cellText(header[c]);
+      return `<option value="${c}">${colLetter(c)} · ${esc(h || "(sin título)")}${h ? "" : ` – ej: ${esc(sample(c))}`}</option>`;
+    }).join("");
+    const headerOptions = [`<option value="-1">El archivo no tiene títulos</option>`].concat(
+      rows.slice(0, 30).map((r, i) => {
+        const txt = (r || []).filter((v) => !isEmpty(v)).map(cellText).slice(0, 4).join(", ");
+        return txt ? `<option value="${i}">Fila ${i + 1}: ${esc(txt.slice(0, 45))}</option>` : "";
+      })).join("");
+
+    box.hidden = false;
+    box.innerHTML = `<div class="import-box">
+      <h3>${esc(st.fileName)}</h3>
+      ${st.sheets.length > 1 ? `<label class="field"><span>Hoja</span><select id="impSheet">${st.sheets.map((s, i) => `<option value="${i}">${esc(s.sheet)} (${num.format(s.data.length)} filas)</option>`).join("")}</select></label>` : ""}
+      <label class="field"><span>Fila de títulos</span><select id="impHeader">${headerOptions}</select></label>
+      <p class="hint">Revisa qué columna del archivo corresponde a cada dato. Las marcadas en verde se detectaron solas.</p>
+      <div class="map-grid">
+        ${FIELDS.map((f) => `<label for="map_${f.key}" class="${f.req ? "req" : ""}">${f.label}</label>
+          <select id="map_${f.key}" data-field="${f.key}" class="${st.map[f.key] != null ? "found" : ""}">
+            <option value="">— No está en el archivo —</option>${colOptions}
+          </select>`).join("")}
+      </div>
+      <div class="stats">
+        <span>${num.format(products.length)} productos</span>
+        <span>${num.format(created)} nuevos</span>
+        <span>${num.format(updated)} se actualizan</span>
+        ${noCode ? `<span class="warn">${num.format(noCode)} sin código de barras</span>` : ""}
+        ${noCost ? `<span class="warn">${num.format(noCost)} sin costo</span>` : ""}
+        ${ignored ? `<span class="warn">${num.format(ignored)} valores con texto ignorados</span>` : ""}
+        ${skipped ? `<span class="warn">${num.format(skipped)} filas sin nombre omitidas</span>` : ""}
+      </div>
+      ${products.length ? `<div class="table-wrap"><table class="preview">
+        <tr><th>Producto</th><th>Costo</th><th>Venta</th><th>Mayor</th><th>Paquete</th></tr>
+        ${products.slice(0, 8).map((p) => `<tr>
+          <td>${esc(p.name)}${p.barcode ? `<br><span class="muted">${esc(p.barcode)}</span>` : ""}</td>
+          <td>${p.cost != null ? fmtMoney(p.cost) : "—"}</td>
+          <td>${p.price != null ? fmtMoney(p.price) : "—"}</td>
+          <td>${p.wholesale != null ? fmtMoney(p.wholesale) : "—"}</td>
+          <td>${p.packValue != null ? fmtMoney(p.packValue) : "—"}</td>
+        </tr>`).join("")}
+      </table></div>${products.length > 8 ? `<p class="hint center">… y ${num.format(products.length - 8)} más</p>` : ""}` : `<p class="hint">No se encontraron productos. Revisa la columna del nombre y la fila de títulos.</p>`}
+      <p class="hint">Los productos que ya existen (mismo código o mismo nombre) se actualizan solo con los valores que trae el archivo; su foto se conserva.</p>
+      <div class="actions">
+        <button class="btn ghost" id="impCancel">Cancelar</button>
+        <button class="btn primary" id="impGo" ${products.length ? "" : "disabled"}>Importar ${num.format(products.length)}</button>
+      </div>
+    </div>`;
+    if ($("impSheet")) $("impSheet").value = String(st.sheetIndex);
+    $("impHeader").value = String(st.headerRow);
+    FIELDS.forEach((f) => { $(`map_${f.key}`).value = st.map[f.key] != null ? String(st.map[f.key]) : ""; });
+  }
+
+  $("importPreview").addEventListener("change", (e) => {
+    const st = importState;
+    if (!st) return;
+    if (e.target.id === "impSheet") {
+      st.sheetIndex = Number(e.target.value);
+      st.headerRow = detectHeaderRow(st.sheets[st.sheetIndex].data);
+      st.map = autoMap(st.sheets[st.sheetIndex].data, st.headerRow);
+    } else if (e.target.id === "impHeader") {
+      st.headerRow = Number(e.target.value);
+      st.map = autoMap(st.sheets[st.sheetIndex].data, st.headerRow);
+    } else if (e.target.dataset.field) {
+      const f = e.target.dataset.field;
+      if (e.target.value === "") delete st.map[f];
+      else st.map[f] = Number(e.target.value);
+    }
+    renderImportPreview();
+  });
+  $("importPreview").addEventListener("click", (e) => {
+    if (e.target.id === "impCancel") { importState = null; renderImportPreview(); $("importStatus").textContent = ""; }
+    if (e.target.id === "impGo") runImport();
+  });
+
+  $("importBtn").addEventListener("click", () => { if (!busy) $("importFile").click(); });
+  $("importFile").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    $("importStatus").textContent = "Leyendo archivo…";
+    let sheets;
+    try {
+      sheets = (await readSpreadsheet(file)).filter((s) => s.data && s.data.length);
+    } catch (err) {
+      console.error(err);
+      $("importStatus").textContent = "";
+      return toast(err.message === "xls"
+        ? "Ese archivo es de Excel antiguo (.xls). Ábrelo en Excel y guárdalo como .xlsx"
+        : "No se pudo leer el archivo. Usa un archivo de Excel (.xlsx) o CSV", "err");
+    }
+    if (!sheets.length) { $("importStatus").textContent = ""; return toast("El archivo está vacío", "err"); }
+    // Hoja por defecto: la llamada "Productos" o la que tenga más filas
+    let sheetIndex = sheets.findIndex((s) => /product/i.test(s.sheet));
+    if (sheetIndex < 0) sheetIndex = sheets.reduce((best, s, i) => (s.data.length > sheets[best].data.length ? i : best), 0);
+    const headerRow = detectHeaderRow(sheets[sheetIndex].data);
+    importState = { fileName: file.name, sheets, sheetIndex, headerRow, map: autoMap(sheets[sheetIndex].data, headerRow), index: await getIndex() };
+    $("importStatus").textContent = "";
+    renderImportPreview();
+    $("importPreview").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  async function runImport() {
+    const st = importState;
+    if (!st || busy || !st.products?.length) return;
+    if (st.map.name == null) return toast("Elige la columna del nombre del producto", "err");
+    busy = true;
+    $("impGo").disabled = true;
+    const setP = (f, text) => {
+      $("importProgress").hidden = f == null;
+      $("importProgress").firstElementChild.style.width = `${Math.round((f || 0) * 100)}%`;
+      if (text != null) $("importStatus").textContent = text;
+    };
+    let created = 0, updated = 0;
+    try {
+      const all = await Products.all();
+      const byCode = new Map(all.map((p) => [p.barcode, p]));
+      const byName = new Map(all.map((p) => [norm(p.name), p]));
+      let next = 0;
+      all.forEach((p) => { const m = /^SC-(\d+)$/.exec(p.barcode); if (m) next = Math.max(next, Number(m[1])); });
+      const batch = [];
+      const renames = [];
+      const now = Date.now();
+      st.products.forEach((row) => {
+        const { _row, ...data } = row;
+        const fields = Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+        let existing = fields.barcode ? byCode.get(fields.barcode) : null;
+        let oldKey = null;
+        if (!existing) {
+          const sameName = byName.get(norm(fields.name));
+          // Mismo nombre: actualizarlo (si tenía código interno y ahora trae código real, se cambia)
+          if (sameName && (!fields.barcode || isNoCode(sameName.barcode))) {
+            existing = sameName;
+            if (fields.barcode && fields.barcode !== sameName.barcode) oldKey = sameName.barcode;
+          }
+        }
+        let product;
+        if (existing) {
+          product = { ...existing, ...fields, barcode: fields.barcode || existing.barcode, updatedAt: now };
+          updated++;
+        } else {
+          product = { cost: 0, price: 0, unit: "U", photo: null, createdAt: now, ...fields, updatedAt: now };
+          if (!product.barcode) product.barcode = `SC-${String(++next).padStart(4, "0")}`;
+          created++;
+        }
+        if (oldKey) { renames.push([oldKey, product]); byCode.delete(oldKey); }
+        else batch.push(product);
+        byCode.set(product.barcode, product);
+        byName.set(norm(product.name), product);
+      });
+      // Evitar escribir dos veces el mismo código (filas repetidas en el archivo: gana la última)
+      const unique = [...new Map(batch.map((p) => [p.barcode, p])).values()];
+      for (let i = 0; i < unique.length; i += 100) {
+        await Products.putMany(unique.slice(i, i + 100));
+        setP(Math.min(1, (i + 100) / unique.length), `Importando… ${num.format(Math.min(i + 100, unique.length))} de ${num.format(unique.length)}`);
+      }
+      for (const [oldKey, p] of renames) {
+        await Products.replace(oldKey, p);
+        await syncInventory(oldKey, p);
+      }
+      // Actualizar costos del inventario en curso de los productos importados
+      const inv = await Inventory.all();
+      for (const r of inv) {
+        const p = byCode.get(r.barcode);
+        if (p && (st.map.cost != null || st.map.packValue != null)) {
+          const c = costFor(p, rowUnit(r));
+          if (c && c !== r.cost) await Inventory.put({ ...r, cost: c, name: p.name });
+        }
+      }
+      invalidateIndex();
+      importState = null;
+      renderImportPreview();
+      setP(null, `Importación completa: ${num.format(created)} nuevos y ${num.format(updated)} actualizados.`);
+      toast("Productos importados", "ok");
+      renderStorage();
+    } catch (err) {
+      console.error(err);
+      invalidateIndex();
+      setP(null, "La importación no se pudo completar.");
+      toast("Error al importar", "err");
+    } finally {
+      busy = false;
+    }
+  }
+
+  // ----- Plantilla y exportación
+  const HEADER_STYLE = { fontWeight: "bold", color: "#FFFFFF", backgroundColor: "#64A283", alignVertical: "center", height: 26 };
+  const MONEY_FMT = "#,##0";
+  const productColumns = [{ width: 18 }, { width: 34 }, { width: 12 }, { width: 15 }, { width: 15 }, { width: 15 }, { width: 18 }];
+
+  async function writeXlsx(sheets, fileName) {
+    if (!window.writeXlsxFile) return toast("El generador de Excel aún se está cargando", "err");
+    const blob = await window.writeXlsxFile(sheets, { fontFamily: "Calibri", fontSize: 11 }).toBlob();
+    await saveFile([blob], fileName, XLSX_MIME, "view");
+    if (!isAndroidApp) toast("Archivo de Excel descargado", "ok");
+  }
+
+  $("templateBtn").addEventListener("click", () => {
+    const head = FIELDS.map((f) => ({ value: f.label, ...HEADER_STYLE }));
+    const ex = (code, name, unit, cost, price, mayor, pack) => [
+      { value: code, type: String }, name, unit,
+      ...[cost, price, mayor, pack].map((v) => (v == null ? null : { value: v, type: Number, format: MONEY_FMT })),
+    ];
+    const help = [
+      [{ value: "Cómo llenar la plantilla", fontWeight: "bold", fontSize: 14 }],
+      [],
+      [{ value: "Columna", ...HEADER_STYLE }, { value: "Qué escribir", ...HEADER_STYLE }, { value: "¿Obligatoria?", ...HEADER_STYLE }],
+      ["Código de barras", "El número del código de barras. Si el producto no tiene, déjala vacía: la app le asigna un código interno y lo encuentras por el nombre.", "No"],
+      ["Nombre del producto", "El nombre como lo quieres ver en la app.", "Sí"],
+      ["Se vende por (U/Kg)", "Escribe U si se vende por unidad o Kg si se vende por kilo. Si la dejas vacía se toma U.", "No"],
+      ["Costo por unidad", "Lo que te cuesta una unidad (o un kilo). Solo números, sin $ ni puntos si puedes.", "No"],
+      ["Valor de venta", "Precio de venta al detal.", "No"],
+      ["Valor por mayor", "Precio cuando otro negocio compra en grandes cantidades.", "No"],
+      ["Valor por paquete/paca", "Valor del paquete o paca completo (ej: paca de 24 aguas). Se usa cuando en el inventario cuentas por paquetes.", "No"],
+      [],
+      [{ value: "Ejemplos (escribe tus productos en la hoja «Productos»)", fontWeight: "bold" }],
+      FIELDS.map((f) => ({ value: f.label, fontWeight: "bold", backgroundColor: "#EDF6F1" })),
+      ex("7702001000001", "Agua cristal 600 ml", "U", 900, 1500, 1200, 20000),
+      ex("", "Tomate chonto", "Kg", 3000, 4200, 3800, null),
+      ex("7702002000002", "Jabón en barra x3", "U", 1800, 2600, 2300, 5100),
+      [],
+      ["Consejos: no combines celdas, usa una fila por producto y deja la primera fila con los títulos. Puedes cambiar el orden de las columnas: la app las reconoce por el título."],
+    ];
+    writeXlsx([
+      { sheet: "Productos", data: [head], columns: productColumns, stickyRowsCount: 1 },
+      { sheet: "Instrucciones", data: help, columns: [{ width: 24 }, { width: 70 }, { width: 14 }, { width: 15 }, { width: 15 }, { width: 15 }, { width: 18 }] },
+    ], "plantilla-productos.xlsx");
+  });
+
+  $("exportXlsBtn").addEventListener("click", async () => {
+    const all = (await Products.all()).sort((a, b) => a.name.localeCompare(b.name, "es"));
+    if (!all.length) return toast("Aún no hay productos para exportar", "err");
+    const money = (v) => (v || v === 0 ? { value: v, type: Number, format: MONEY_FMT } : null);
+    const data = [FIELDS.map((f) => ({ value: f.label, ...HEADER_STYLE }))].concat(all.map((p) => [
+      { value: p.barcode, type: String }, p.name, unitOf(p), money(p.cost), money(p.price), money(p.wholesale), money(p.packValue),
+    ]));
+    writeXlsx([{ sheet: "Productos", data, columns: productColumns, stickyRowsCount: 1 }], `productos-${stamp()}.xlsx`);
+  });
+
+  // ---------------------------------------------------------------------------
   // Inicio
   // ---------------------------------------------------------------------------
   // Botón "atrás" de Android: cierra ventanas abiertas o vuelve a la primera pestaña
@@ -1180,13 +1673,14 @@
     if (!$("scanner").hidden) { closeScanner(); return true; }
     if (!$("confirm").hidden) { $("confirmNo").click(); return true; }
     if (!$("photoView").hidden) { $("photoView").hidden = true; return true; }
+    if (importState) { importState = null; renderImportPreview(); return true; }
     if (currentView !== "registrar") { showView("registrar"); return true; }
     return false;
   };
   window.__toast = toast;
 
   updateUnitLabels();
-  updateInvCostLabel();
+  updateInvUnitUI();
   renderInventory();
   // Optimizar en segundo plano las fotos guardadas con la versión anterior
   setTimeout(() => optimizePhotos(false), 2000);
