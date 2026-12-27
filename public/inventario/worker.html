@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#7fb89a" />
+  <title>Inventario Trabajador</title>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icons/icon.svg" alt="" width="32" height="32" />
+      <h1 id="viewTitle">Inventario Trabajador</h1>
+    </div>
+  </header>
+  <div id="netBar" class="netbar wait" hidden><span id="netText">Conectando…</span><span id="netQueue"></span></div>
+
+  <main>
+    <!-- ============ VINCULAR ============ -->
+    <section id="view-setup" class="view">
+      <div class="card setup">
+        <svg class="big-icon" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2zM6.5 6.5h1v1h-1zM16.5 6.5h1v1h-1zM6.5 16.5h1v1h-1z"/></svg>
+        <h2 class="card-title">Vincular con el celular principal</h2>
+        <p class="text" id="setupText">Conéctate al mismo WiFi del negocio. En el celular principal ve a <b>Datos → Trabajadores → Vincular un trabajador</b> y escanea el código QR que aparece.</p>
+        <div id="setupMsg" class="banner warn" hidden></div>
+        <button class="btn primary block" id="scanQr">Escanear código QR</button>
+        <div id="nameStep" hidden>
+          <label class="field">
+            <span>Tu nombre</span>
+            <input id="workerName" placeholder="Ej: Juan" maxlength="40" autocomplete="off" />
+          </label>
+          <p class="hint">Así sabrá el dueño quién contó cada producto.</p>
+          <button class="btn primary block" id="pairBtn">Vincular</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ CONSULTAR ============ -->
+    <section id="view-consultar" class="view">
+      <div class="card">
+        <div class="input-row suggest-wrap">
+          <input id="qBarcode" type="search" enterkeyhint="search" placeholder="Código de barras o nombre" />
+          <button type="button" class="icon-btn" data-scan="qBarcode" aria-label="Escanear código">
+            <svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8v8M10 8v8M13 8v8M17 8v8"/></svg>
+          </button>
+        </div>
+        <button class="btn primary block" id="scanQuery">Escanear para consultar</button>
+      </div>
+      <div id="queryResult"></div>
+    </section>
+
+    <!-- ============ INVENTARIO ============ -->
+    <section id="view-inventario" class="view">
+      <div class="card">
+        <div class="input-row suggest-wrap">
+          <input id="iBarcode" type="search" enterkeyhint="search" placeholder="Código de barras o nombre" />
+          <button type="button" class="icon-btn" data-scan="iBarcode" aria-label="Escanear código">
+            <svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8v8M10 8v8M13 8v8M17 8v8"/></svg>
+          </button>
+        </div>
+        <button class="btn primary block" id="scanInventory">Escanear producto</button>
+
+        <div id="invCurrent" class="inv-current" hidden>
+          <div class="inv-current-head">
+            <strong id="invName"></strong>
+            <span class="muted" id="invCode"></span>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Cantidad</span>
+              <input id="invQty" inputmode="decimal" placeholder="0" />
+            </label>
+            <div class="field">
+              <span>Unidad</span>
+              <div class="seg" role="radiogroup" aria-label="Unidad">
+                <label><input type="radio" name="invUnit" value="U" checked /><span>U</span></label>
+                <label><input type="radio" name="invUnit" value="Kg" /><span>Kg</span></label>
+                <label><input type="radio" name="invUnit" value="Paq" /><span>Paquete</span></label>
+              </div>
+            </div>
+          </div>
+          <p class="hint" id="invPackHint"></p>
+          <div class="grid-2">
+            <label class="field">
+              <span id="invCostLabel">Costo</span>
+              <input id="invCost" readonly tabindex="-1" />
+            </label>
+            <label class="field">
+              <span>Total</span>
+              <input id="invTotal" readonly tabindex="-1" class="strong" />
+            </label>
+          </div>
+          <button class="btn primary block" id="invAdd">Agregar al inventario</button>
+        </div>
+      </div>
+
+      <!-- Registrar un producto que no existe (queda pendiente de aprobación) -->
+      <form id="newForm" class="card" autocomplete="off" novalidate hidden>
+        <div class="banner warn"><span>Producto nuevo: quedará <b>pendiente</b> hasta que el dueño lo apruebe.</span></div>
+        <label class="field">
+          <span>Código de barras <em class="opt">(opcional)</em></span>
+          <input id="nBarcode" inputmode="numeric" placeholder="Sin código" />
+        </label>
+        <label class="field">
+          <span>Nombre del producto</span>
+          <input id="nName" placeholder="Ej: Arroz Diana 500 g" />
+        </label>
+        <div class="field">
+          <span>Se vende por</span>
+          <div class="seg" role="radiogroup" aria-label="Se vende por">
+            <label><input type="radio" name="nUnit" value="U" checked /><span>Unidad (U)</span></label>
+            <label><input type="radio" name="nUnit" value="Kg" /><span>Kilogramo (Kg)</span></label>
+          </div>
+        </div>
+        <div class="grid-2">
+          <label class="field"><span>Valor de costo</span><input id="nCost" class="money" inputmode="numeric" placeholder="$ 0" /></label>
+          <label class="field"><span>Valor de venta</span><input id="nPrice" class="money" inputmode="numeric" placeholder="$ 0" /></label>
+        </div>
+        <div class="grid-2">
+          <label class="field"><span>Valor por mayor <em class="opt">(opcional)</em></span><input id="nWholesale" class="money" inputmode="numeric" placeholder="$ 0" /></label>
+          <label class="field"><span>Valor por paquete/paca <em class="opt">(opcional)</em></span><input id="nPack" class="money" inputmode="numeric" placeholder="$ 0" /></label>
+        </div>
+        <div class="grid-2">
+          <label class="field"><span>Cantidad contada</span><input id="nQty" inputmode="decimal" placeholder="0" /></label>
+          <div class="field">
+            <span>Unidad</span>
+            <div class="seg" role="radiogroup" aria-label="Unidad contada">
+              <label><input type="radio" name="nQtyUnit" value="U" checked /><span>U</span></label>
+              <label><input type="radio" name="nQtyUnit" value="Kg" /><span>Kg</span></label>
+              <label><input type="radio" name="nQtyUnit" value="Paq" /><span>Paq</span></label>
+            </div>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn ghost" id="newCancel">Cancelar</button>
+          <button type="submit" class="btn primary">Registrar y agregar</button>
+        </div>
+      </form>
+
+      <div class="grand-total">
+        <div>
+          <span class="muted">Lo que he contado</span>
+          <strong id="mineTotal">$ 0</strong>
+        </div>
+        <div class="right">
+          <span class="muted"><span id="mineCount">0</span> registros</span>
+          <span class="muted" id="mineUnits"></span>
+        </div>
+      </div>
+      <ul id="mineList" class="mine-list"></ul>
+      <div class="actions">
+        <button class="btn danger-soft" id="mineClear">Borrar mi lista</button>
+      </div>
+      <p class="hint center">Tu lista es solo para que lleves la cuenta. Borrarla no quita nada del inventario del celular principal.</p>
+    </section>
+
+    <!-- ============ CONEXIÓN ============ -->
+    <section id="view-conexion" class="view">
+      <div class="card">
+        <h2 class="card-title">Este celular</h2>
+        <dl class="kv wide" id="connInfo"></dl>
+        <button class="btn primary block" id="syncNow">Sincronizar ahora</button>
+      </div>
+      <div class="card">
+        <h2 class="card-title">Desvincular</h2>
+        <p class="text">Desconecta este celular del celular principal. Para volver a usarlo tendrás que escanear el código QR otra vez.</p>
+        <button class="btn danger-soft block" id="unpair">Desvincular este celular</button>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" id="tabbar" aria-label="Secciones" hidden>
+    <button class="tab" data-view="consultar">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
+      Consultar
+    </button>
+    <button class="tab" data-view="inventario">
+      <svg viewBox="0 0 24 24"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></svg>
+      Inventario
+    </button>
+    <button class="tab" data-view="conexion">
+      <svg viewBox="0 0 24 24"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/><path d="M2 9a14.5 14.5 0 0 1 20 0"/></svg>
+      Conexión
+    </button>
+  </nav>
+
+  <!-- Escáner -->
+  <div id="scanner" class="sheet" hidden role="dialog" aria-modal="true" aria-label="Escáner">
+    <div class="sheet-body">
+      <div class="sheet-head">
+        <strong id="scanTitle">Apunta al código de barras</strong>
+        <button class="icon-btn ghost" id="closeScanner" aria-label="Cerrar">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div id="reader"></div>
+      <p class="hint center" id="scanMsg">Iniciando cámara…</p>
+    </div>
+  </div>
+
+  <!-- Confirmación -->
+  <div id="confirm" class="sheet" hidden role="alertdialog" aria-modal="true">
+    <div class="sheet-body small">
+      <p id="confirmText"></p>
+      <div class="actions">
+        <button class="btn ghost" id="confirmNo">Cancelar</button>
+        <button class="btn danger" id="confirmYes">Sí, continuar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="vendor/html5-qrcode.min.js" defer></script>
+  <script src="worker.js" defer></script>
+</body>
+</html>
