@@ -625,6 +625,11 @@
     invalidateIndex();
     toast(editing ? "Cambios guardados" : "Producto guardado", "ok");
     resetForm();
+    // Si el producto editado se estaba mostrando en Consultar, mostrarlo ya actualizado
+    if (editing && $("queryResult").dataset.code === editing) {
+      showProduct(product);
+      if ($("qBarcode").value.trim() === editing || norm($("qBarcode").value) === norm(prev?.name)) $("qBarcode").value = isNoCode(barcode) ? name : barcode;
+    }
     if (editing) showView("consultar");
     else $("fBarcode").focus();
   });
@@ -698,6 +703,11 @@
     </div>`;
   }
 
+  function clearQueryResult() {
+    $("queryResult").innerHTML = "";
+    $("queryResult").dataset.code = "";
+  }
+
   async function runQuery(text) {
     const box = $("queryResult");
     closeSuggest();
@@ -718,6 +728,10 @@
   }
 
   onCodeEntered($("qBarcode"), runQuery);
+  // Al borrar el texto (o tocar la "x" del buscador) se quita el producto mostrado
+  $("qBarcode").addEventListener("input", () => {
+    if ($("qBarcode").value.trim() === "") clearQueryResult();
+  });
   attachSearch($("qBarcode"), async (code) => {
     const p = await Products.get(code);
     if (p) { $("qBarcode").value = p.name; showProduct(p); }
