@@ -31,7 +31,12 @@
   // Productos sin código de barras (importados o a granel) reciben un código interno "SC-0001"
   const isNoCode = (code) => /^SC-\d+$/.test(code || "");
   const codeLabel = (code) => (isNoCode(code) ? `Sin código (${code})` : code);
-  const codeHtml = (code) => (isNoCode(code) ? `<span class="code-none">Sin código</span>` : esc(code));
+  // Productos registrados por trabajadores que esperan aprobación: "P-<celular>-<n>"
+  const isPendingId = (code) => /^P-/.test(code || "");
+  const codeHtml = (code) => (isNoCode(code) ? `<span class="code-none">Sin código</span>` : isPendingId(code) ? `<span class="code-none">Sin código aún</span>` : esc(code));
+  /** "Juan 3 · Ana 2,5" a partir de { Juan: 3, Ana: 2.5 } */
+  const byText = (by) => Object.entries(by || {}).filter(([, q]) => q > 0).map(([n, q]) => `${n} ${numQty.format(round3(q))}`).join(" · ");
+  const hasWorkers = (by) => Object.keys(by || {}).some((k) => k !== OWNER);
 
   /** Convierte "12.500" o "12500" en 12500 (pesos enteros). */
   const parseMoney = (s) => Number(String(s ?? "").replace(/\D/g, "")) || 0;
@@ -110,11 +115,13 @@
   let dbPromise;
   function db() {
     return (dbPromise ||= new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 2);
+      const req = indexedDB.open(DB_NAME, 3);
       req.onupgradeneeded = (ev) => {
         const d = req.result;
         const t = req.transaction;
         if (!d.objectStoreNames.contains("products")) d.createObjectStore("products", { keyPath: "barcode" });
+        // v3: productos que registran los trabajadores y esperan aprobación
+        if (!d.objectStoreNames.contains("pending")) d.createObjectStore("pending", { keyPath: "id" });
         if (!d.objectStoreNames.contains("inventory")) {
           d.createObjectStore("inventory", { keyPath: "id" });
         } else if (ev.oldVersion < 2) {
@@ -159,6 +166,7 @@
   });
   const Products = store("products");
   const Inventory = store("inventory", "id");
+  const Pending = store("pending", "id");
   /** Filas del inventario de un producto (puede tener una por U, Kg y Paq). */
   const rowsOf = async (barcode) => (await Inventory.all()).filter((r) => r.barcode === barcode);
 
@@ -175,7 +183,29 @@
       .sort((a, b) => a.name.localeCompare(b.name, "es"));
     return productIndex;
   }
-  const invalidateIndex = () => (productIndex = null);
+  const invalidateIndex = () => { productIndex = null; schedulePush(); };
+
+  // Conexión con trabajadores (solo en la app Android del celular principal)
+  const Sync = window.AndroidSync?.syncStatus ? window.AndroidSync : null;
+  const OWNER = "Principal";
+  let syncEnabled = false;
+  let pushTimer = null;
+  /** Envía al servidor local la lista de productos (sin fotos) para los trabajadores. */
+  function schedulePush() {
+    if (!Sync || !syncEnabled) return;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(pushCatalog, 400);
+  }
+  async function pushCatalog() {
+    if (!Sync || !syncEnabled) return;
+    const prods = (await Products.all()).map((p) => ({
+      barcode: p.barcode, name: p.name, unit: unitOf(p), cost: p.cost || 0, price: p.price || 0,
+      wholesale: p.wholesale || null, packValue: p.packValue || null,
+    }));
+    const pend = (await Pending.all()).map(({ id, barcode, name, unit, cost, price, wholesale, packValue, by }) =>
+      ({ id, barcode, name, unit, cost, price, wholesale, packValue, by }));
+    Sync.syncSetCatalog(JSON.stringify(prods), JSON.stringify(pend));
+  }
 
   function searchIndex(index, q, limit = 8) {
     const nq = norm(q);
@@ -306,7 +336,7 @@
     window.scrollTo({ top: 0 });
     if (name === "consultar") renderProductList();
     if (name === "inventario") renderInventory();
-    if (name === "datos") renderStorage();
+    if (name === "datos") { renderStorage(); renderWorkers(); }
   }
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => showView(t.dataset.view)));
 
@@ -524,8 +554,11 @@
   // ---------------------------------------------------------------------------
   const form = $("productForm");
 
+  let approvingPending = null;
   function resetForm() {
     form.reset();
+    approvingPending = null;
+    $("editBannerText").textContent = "Editando producto";
     $("editingId").value = "";
     $("editBanner").hidden = true;
     $("saveBtn").textContent = "Guardar producto";
@@ -566,7 +599,11 @@
     $("fName").focus();
   }
 
-  $("cancelEdit").addEventListener("click", () => { resetForm(); showView("consultar"); });
+  $("cancelEdit").addEventListener("click", () => {
+    const back = approvingPending ? "inventario" : "consultar";
+    resetForm();
+    showView(back);
+  });
 
   onCodeEntered($("fBarcode"), async (code) => {
     if (!code) return;
@@ -614,17 +651,26 @@
       createdAt: prev?.createdAt || Date.now(),
       updatedAt: Date.now(),
     };
+    const approving = approvingPending;
     try {
       await Products.replace(editing || barcode, product);
       // Si el producto está en el inventario en curso, actualizar nombre/costo/código
       if (editing) await syncInventory(editing, product);
+      // Producto de un trabajador revisado y aprobado
+      if (approving) await finalizePending(approving, product);
     } catch (err) {
       console.error(err);
       return toast("No se pudo guardar. ¿Memoria llena?", "err");
     }
     invalidateIndex();
-    toast(editing ? "Cambios guardados" : "Producto guardado", "ok");
+    toast(approving ? `"${name}" aprobado y guardado` : editing ? "Cambios guardados" : "Producto guardado", "ok");
     resetForm();
+    if (approving) { renderPending(); showView("inventario"); return; }
+    // Si el producto editado se estaba mostrando en Consultar, mostrarlo ya actualizado
+    if (editing && $("queryResult").dataset.code === editing) {
+      showProduct(product);
+      if ($("qBarcode").value.trim() === editing || norm($("qBarcode").value) === norm(prev?.name)) $("qBarcode").value = isNoCode(barcode) ? name : barcode;
+    }
     if (editing) showView("consultar");
     else $("fBarcode").focus();
   });
@@ -698,6 +744,11 @@
     </div>`;
   }
 
+  function clearQueryResult() {
+    $("queryResult").innerHTML = "";
+    $("queryResult").dataset.code = "";
+  }
+
   async function runQuery(text) {
     const box = $("queryResult");
     closeSuggest();
@@ -718,6 +769,10 @@
   }
 
   onCodeEntered($("qBarcode"), runQuery);
+  // Al borrar el texto (o tocar la "x" del buscador) se quita el producto mostrado
+  $("qBarcode").addEventListener("input", () => {
+    if ($("qBarcode").value.trim() === "") clearQueryResult();
+  });
   attachSearch($("qBarcode"), async (code) => {
     const p = await Products.get(code);
     if (p) { $("qBarcode").value = p.name; showProduct(p); }
@@ -833,7 +888,9 @@
     const p = invProduct;
     const id = rowId(p.barcode, unit);
     const existing = await Inventory.get(id);
-    const base = { name: p.name, cost: costFor(p, unit), unit, updatedAt: Date.now() };
+    const by = { ...(existing?.by || {}) };
+    by[OWNER] = round3((by[OWNER] || 0) + qty);
+    const base = { name: p.name, cost: costFor(p, unit), unit, updatedAt: Date.now(), by };
     const row = existing
       ? { ...existing, ...base, qty: round3(existing.qty + qty) }
       : { id, barcode: p.barcode, ...base, qty: round3(qty), addedAt: Date.now() };
@@ -878,7 +935,8 @@
     $("invList").innerHTML = rows.length
       ? rows.map((r) => `<li data-row="${esc(r.id)}" class="${r.id === flashId ? "flash" : ""}">
           <div class="inv-row-head">
-            <div><div class="name">${esc(r.name)}</div><div class="muted">${codeHtml(r.barcode)}</div></div>
+            <div><div class="name">${esc(r.name)}</div><div class="muted">${codeHtml(r.barcode)}${r.pending ? ` <span class="badge-pend">Por aprobar</span>` : ""}</div>
+              ${hasWorkers(r.by) ? `<div class="by">Contado por: ${esc(byText(r.by))}</div>` : ""}</div>
             <div class="mini-actions"><button class="del" data-invdel="${esc(r.id)}" aria-label="Quitar">${ICON_DEL}</button></div>
           </div>
           <div class="inv-row-nums">
@@ -965,14 +1023,20 @@
 
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF({ unit: "pt", format: "letter" });
+    if (rows.some((r) => hasWorkers(r.by))) doc.setFontSize(9);
     const now = new Date();
     const dateStr = now.toLocaleString("es-CO", { dateStyle: "long", timeStyle: "short" });
     const green = [100, 162, 131];
     const s = summarize(rows);
     const unitText = (r) => rowUnit(r);
-    const body = rows.map((r, i) => [
-      i + 1, isNoCode(r.barcode) ? "Sin código" : r.barcode, r.name, fmtMoney(r.cost), numQty.format(round3(r.qty)), unitText(r), fmtMoney(round2(r.cost * r.qty)),
-    ]);
+    // Columna "Contado por" solo si algún trabajador contó productos
+    const withBy = rows.some((r) => hasWorkers(r.by));
+    const body = rows.map((r, i) => {
+      const line = [i + 1, isNoCode(r.barcode) || isPendingId(r.barcode) ? "Sin código" : r.barcode, r.name + (r.pending ? " (por aprobar)" : ""),
+        fmtMoney(r.cost), numQty.format(round3(r.qty)), unitText(r), fmtMoney(round2(r.cost * r.qty))];
+      if (withBy) line.splice(6, 0, byText(r.by));
+      return line;
+    });
 
     doc.setFont("helvetica", "bold");
     doc.setFontSize(18);
@@ -986,9 +1050,9 @@
 
     doc.autoTable({
       startY: 98,
-      head: [["#", "Código", "Producto", "Costo", "Cantidad", "Unidad", "Total"]],
+      head: [["#", "Código", "Producto", "Costo", "Cantidad", "Unidad"].concat(withBy ? ["Contado por"] : [], ["Total"])],
       body,
-      foot: [[{ content: "TOTAL INVENTARIO", colSpan: 6, styles: { halign: "right" } }, { content: fmtMoney(s.grand), styles: { halign: "right" } }]],
+      foot: [[{ content: "TOTAL INVENTARIO", colSpan: withBy ? 7 : 6, styles: { halign: "right" } }, { content: fmtMoney(s.grand), styles: { halign: "right" } }]],
       theme: "grid",
       styles: { font: "helvetica", fontSize: 9, cellPadding: 5, lineColor: [225, 236, 230], textColor: [47, 62, 55] },
       headStyles: { fillColor: green, textColor: 255, fontStyle: "bold" },
@@ -999,8 +1063,8 @@
         1: { cellWidth: 82 },
         3: { halign: "right", cellWidth: 70 },
         4: { halign: "right", cellWidth: 52 },
-        5: { halign: "center", cellWidth: 52 },
-        6: { halign: "right", cellWidth: 80 },
+        5: { halign: "center", cellWidth: 46 },
+        ...(withBy ? { 6: { cellWidth: 90, fontSize: 8 }, 7: { halign: "right", cellWidth: 74 } } : { 6: { halign: "right", cellWidth: 80 } }),
       },
       showFoot: "lastPage",
       didDrawPage: () => {
@@ -1665,6 +1729,326 @@
   });
 
   // ---------------------------------------------------------------------------
+  // Trabajadores: celulares vinculados por WiFi que consultan y cuentan
+  // ---------------------------------------------------------------------------
+  const ago = (t) => {
+    if (!t) return "nunca";
+    const m = Math.round((Date.now() - t) / 60000);
+    if (m < 1) return "hace un momento";
+    if (m < 60) return `hace ${m} min`;
+    const h = Math.round(m / 60);
+    if (h < 24) return `hace ${h} h`;
+    return new Date(t).toLocaleDateString("es-CO", { day: "numeric", month: "short" });
+  };
+  const n0 = (v) => (v == null || v === "" || isNaN(Number(v)) ? null : Number(v));
+
+  function syncState() {
+    try { return JSON.parse(Sync.syncStatus()); } catch { return null; }
+  }
+
+  function renderWorkers() {
+    if (!Sync) return;
+    const st = syncState();
+    if (!st) return;
+    syncEnabled = !!st.enabled;
+    $("workersCard").hidden = false;
+    const box = $("syncStatusBox");
+    const online = (st.devices || []).filter((d) => d.online).length;
+    if (!st.enabled) {
+      box.className = "sync-status off";
+      box.innerHTML = `<div><span class="dot"></span><strong>Apagada</strong></div><span>Actívala cuando tus trabajadores vayan a consultar o a hacer inventario.</span>`;
+    } else if (!st.ip) {
+      box.className = "sync-status off";
+      box.innerHTML = `<div><span class="dot"></span><strong>Sin WiFi</strong></div><span>Conecta este celular al WiFi del negocio.</span>`;
+    } else {
+      box.className = "sync-status";
+      box.innerHTML = `<div><span class="dot on"></span><strong>Activa</strong> · ${online === 1 ? "1 trabajador conectado" : `${online} trabajadores conectados`}</div>
+        <span class="muted">Funciona aunque cierres la app, mientras este celular esté encendido y en el WiFi. Gasta algo más de batería: apágala cuando no la uses.</span>`;
+    }
+    $("syncToggle").textContent = st.enabled ? "Apagar conexión con trabajadores" : "Activar conexión con trabajadores";
+    $("syncToggle").className = `btn block ${st.enabled ? "danger-soft" : "primary"}`;
+    $("pairBtn").hidden = !st.enabled;
+    $("batteryAlert").hidden = !st.enabled || st.batteryOk !== false;
+    const devs = (st.devices || []).sort((a, b) => (b.online - a.online) || (b.lastSeen - a.lastSeen));
+    $("devTitle").hidden = devs.length === 0;
+    $("deviceList").innerHTML = devs.map((d) => `<li>
+        <div><div class="name"><span class="dot ${d.online ? "on" : ""}"></span>${esc(d.name)}</div>
+          <div class="muted">${d.online ? "Conectado ahora" : `Visto ${ago(d.lastSeen)}`}</div></div>
+        <div class="controls">
+          <select class="role" data-role="${esc(d.id)}" aria-label="Permiso de ${esc(d.name)}">
+            <option value="counter" ${d.role !== "editor" ? "selected" : ""}>Contador</option>
+            <option value="editor" ${d.role === "editor" ? "selected" : ""}>Editor</option>
+          </select>
+          <button class="icon-btn ghost" data-unpair="${esc(d.id)}" aria-label="Desvincular ${esc(d.name)}">${ICON_DEL}</button>
+        </div>
+      </li>`).join("");
+  }
+
+  async function initSync() {
+    if (!Sync) return;
+    const st = syncState();
+    syncEnabled = !!st?.enabled;
+    if (syncEnabled) await pushCatalog();
+    await processSyncEvents();
+    // Revisar cada pocos segundos por si no llegó el aviso (app en segundo plano, etc.)
+    setInterval(() => {
+      if (document.hidden) return;
+      processSyncEvents();
+      if (currentView === "datos") renderWorkers();
+    }, 3000);
+  }
+  window.__syncChanged = () => {
+    processSyncEvents();
+    if (currentView === "datos") renderWorkers();
+  };
+
+  if (Sync) {
+    $("syncToggle").addEventListener("click", async () => {
+      const st = syncState();
+      if (st?.enabled) {
+        const ok = await confirmDialog("¿Apagar la conexión? Los trabajadores no podrán consultar precios actualizados ni enviar conteos hasta que la vuelvas a activar. Lo que cuenten mientras tanto se enviará después.", "Apagar");
+        if (!ok) return;
+        Sync.syncSetEnabled(false);
+        syncEnabled = false;
+      } else {
+        Sync.syncSetEnabled(true);
+        syncEnabled = true;
+        await pushCatalog();
+      }
+      setTimeout(renderWorkers, 300);
+      renderWorkers();
+    });
+    $("batteryBtn").addEventListener("click", () => Sync.syncAskBattery());
+    $("pairBtn").addEventListener("click", showPairQr);
+    $("qrClose").addEventListener("click", () => ($("qrSheet").hidden = true));
+    $("qrNewKey").addEventListener("click", async () => {
+      const ok = await confirmDialog("¿Cambiar el código QR? El código actual dejará de servir para vincular celulares nuevos. Los celulares ya vinculados siguen funcionando.", "Cambiar código");
+      if (!ok) return;
+      Sync.syncNewKey();
+      showPairQr();
+      toast("Código QR cambiado", "ok");
+    });
+    $("deviceList").addEventListener("change", (e) => {
+      const id = e.target.dataset.role;
+      if (!id) return;
+      Sync.syncSetRole(id, e.target.value);
+      toast(e.target.value === "editor" ? "Ahora puede consultar, contar y cambiar precios" : "Ahora puede consultar y contar", "ok");
+    });
+    $("deviceList").addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-unpair]");
+      if (!b) return;
+      const d = (syncState()?.devices || []).find((x) => x.id === b.dataset.unpair);
+      if (!d) return;
+      const ok = await confirmDialog(`¿Desvincular el celular de ${d.name}? Ya no podrá consultar ni enviar conteos. Para volver a usarlo tendrá que escanear el código QR otra vez.`, "Desvincular");
+      if (!ok) return;
+      Sync.syncRemoveDevice(d.id);
+      renderWorkers();
+    });
+  }
+
+  function showPairQr() {
+    const st = syncState();
+    if (!st) return;
+    if (!st.ip) return toast("Conecta este celular al WiFi del negocio", "err");
+    const data = JSON.stringify({ inv: 1, h: st.ip, p: st.port, k: st.key, s: st.sid });
+    if (window.qrcode) {
+      const qr = window.qrcode(0, "M");
+      qr.addData(data);
+      qr.make();
+      $("qrBox").innerHTML = qr.createSvgTag(6, 2);
+    } else {
+      $("qrBox").textContent = "No se pudo crear el código QR";
+    }
+    $("qrInfo").textContent = `Este celular: ${st.ip}`;
+    $("qrSheet").hidden = false;
+  }
+
+  // ----- Aplicar lo que envían los trabajadores
+  let processing = false;
+  async function processSyncEvents() {
+    if (!Sync || processing) return;
+    processing = true;
+    try {
+      let events = [];
+      try { events = JSON.parse(Sync.syncTakeEvents() || "[]"); } catch { events = []; }
+      if (!events.length) return;
+      const done = [];
+      let counts = 0, news = 0, edits = 0, flashId = null, lastCount = null;
+      const edited = new Set();
+      for (const ev of events) {
+        try {
+          if (ev.type === "product") { if (await applyPendingEvent(ev)) news++; }
+          else if (ev.type === "count") { flashId = await applyCountEvent(ev); counts++; lastCount = ev; }
+          else if (ev.type === "edit") { if (await applyEditEvent(ev)) { edits++; edited.add(ev.barcode); } }
+        } catch (err) { console.error(err); }
+        done.push(ev.id);
+      }
+      Sync.syncAck(JSON.stringify(done));
+      if (news || edits) invalidateIndex();
+      if (news) schedulePush();
+      renderPending();
+      if (currentView === "inventario") renderInventory(flashId);
+      const shown = $("queryResult").dataset.code;
+      if (shown && edited.has(shown)) { const p = await Products.get(shown); if (p) showProduct(p); }
+      if (currentView === "consultar" && edits) renderProductList();
+      const msgs = [];
+      if (counts === 1 && lastCount) msgs.push(`${lastCount.by}: ${lastCount.name || "producto"} ${fmtQty(Number(lastCount.qty), lastCount.unit)}`);
+      else if (counts > 1) msgs.push(`${counts} conteos de trabajadores`);
+      if (news) msgs.push(news === 1 ? "1 producto nuevo por aprobar" : `${news} productos nuevos por aprobar`);
+      if (edits) msgs.push(edits === 1 ? "1 precio actualizado" : `${edits} precios actualizados`);
+      if (msgs.length) toast(msgs.join(" · "), "ok");
+    } finally {
+      processing = false;
+    }
+  }
+
+  async function applyPendingEvent(ev) {
+    if (ev.barcode && (await Products.get(ev.barcode))) return false;
+    if (await Pending.get(ev.pid)) return false;
+    await Pending.put({
+      id: ev.pid, barcode: cleanCode(ev.barcode), name: String(ev.name || "").trim(), unit: ev.unit === "Kg" ? "Kg" : "U",
+      cost: n0(ev.cost) || 0, price: n0(ev.price) || 0, wholesale: n0(ev.wholesale), packValue: n0(ev.packValue),
+      by: ev.by, at: ev.at || Date.now(),
+    });
+    return true;
+  }
+
+  /** Suma un conteo del trabajador al inventario (y anota quién lo contó). Devuelve el id de la fila. */
+  async function applyCountEvent(ev) {
+    const code = cleanCode(ev.code);
+    const qty = Number(ev.qty) || 0;
+    const unit = ["U", "Kg", "Paq"].includes(ev.unit) ? ev.unit : "U";
+    const p = await Products.get(code);
+    let pend = null;
+    if (!p) pend = (await Pending.get(code)) || (await Pending.all()).find((x) => x.barcode && x.barcode === code) || null;
+    const src = p || pend;
+    const barcode = p ? p.barcode : pend ? pend.id : code;
+    const id = rowId(barcode, unit);
+    const existing = await Inventory.get(id);
+    const by = { ...(existing?.by || {}) };
+    const who = ev.by || "Trabajador";
+    by[who] = round3((by[who] || 0) + qty);
+    const row = {
+      ...(existing || { id, barcode, addedAt: Date.now() }),
+      name: src?.name || ev.name || existing?.name || code,
+      cost: src ? costFor(src, unit) : existing?.cost || 0,
+      unit, qty: round3((existing?.qty || 0) + qty), by, pending: !p, updatedAt: Date.now(),
+    };
+    await Inventory.put(row);
+    return id;
+  }
+
+  async function applyEditEvent(ev) {
+    const p = await Products.get(ev.barcode);
+    if (!p) return false;
+    const f = ev.fields || {};
+    if ("cost" in f && n0(f.cost) != null) p.cost = n0(f.cost);
+    if ("price" in f && n0(f.price) != null) p.price = n0(f.price);
+    if ("wholesale" in f) p.wholesale = n0(f.wholesale) || null;
+    if ("packValue" in f) p.packValue = n0(f.packValue) || null;
+    p.updatedAt = Date.now();
+    p.editedBy = ev.by;
+    await Products.put(p);
+    await syncInventory(p.barcode, p);
+    return true;
+  }
+
+  // ----- Productos nuevos por aprobar
+  async function renderPending() {
+    const list = (await Pending.all()).sort((a, b) => (a.at || 0) - (b.at || 0));
+    $("pendingCard").hidden = list.length === 0;
+    $("pendingCount").textContent = list.length;
+    $("tabBadge").hidden = list.length === 0;
+    $("tabBadge").textContent = list.length;
+    $("pendingList").innerHTML = list.map((x) => `<li>
+        <div><div class="name">${esc(x.name)}</div>
+          <div class="muted">${x.barcode ? esc(x.barcode) : "Sin código"} · registrado por ${esc(x.by || "trabajador")}</div>
+          <div class="muted">Costo ${fmtMoney(x.cost)} · Venta ${fmtMoney(x.price)}${x.unit === "Kg" ? " (por Kg)" : ""}${x.wholesale ? ` · Mayor ${fmtMoney(x.wholesale)}` : ""}${x.packValue ? ` · Paquete ${fmtMoney(x.packValue)}` : ""}</div></div>
+        <div class="btns">
+          <button class="btn primary" data-approve="${esc(x.id)}">Aprobar</button>
+          <button class="btn ghost" data-fix="${esc(x.id)}">Revisar</button>
+          <button class="btn danger-soft" data-reject="${esc(x.id)}">Rechazar</button>
+        </div>
+      </li>`).join("");
+  }
+
+  /** Pasa las filas del inventario del producto pendiente al producto ya aprobado. */
+  async function finalizePending(pend, product) {
+    const rows = (await Inventory.all()).filter((r) => r.barcode === pend.id);
+    for (const r of rows) {
+      const unit = rowUnit(r);
+      const nid = rowId(product.barcode, unit);
+      const ex = await Inventory.get(nid);
+      const by = { ...(ex?.by || {}) };
+      Object.entries(r.by || {}).forEach(([k, q]) => (by[k] = round3((by[k] || 0) + q)));
+      const merged = { ...(ex || r), id: nid, barcode: product.barcode, name: product.name, unit,
+        qty: round3((ex?.qty || 0) + r.qty), by, pending: false, cost: costFor(product, unit) || r.cost, updatedAt: Date.now() };
+      await Inventory.del(r.id);
+      await Inventory.put(merged);
+    }
+    await Pending.del(pend.id);
+  }
+
+  async function approvePending(id) {
+    const pend = await Pending.get(id);
+    if (!pend) return;
+    let product = pend.barcode ? await Products.get(pend.barcode) : null;
+    if (!product) {
+      product = {
+        barcode: pend.barcode || (await nextNoCode()), name: pend.name, unit: pend.unit || "U",
+        cost: pend.cost || 0, price: pend.price || 0, wholesale: pend.wholesale || null, packValue: pend.packValue || null,
+        photo: null, createdAt: Date.now(), updatedAt: Date.now(), addedBy: pend.by,
+      };
+      await Products.put(product);
+    }
+    await finalizePending(pend, product);
+    invalidateIndex();
+    toast(`"${product.name}" aprobado`, "ok");
+    renderPending();
+    renderInventory();
+  }
+
+  $("pendingList").addEventListener("click", async (e) => {
+    const a = e.target.closest("[data-approve]");
+    if (a) return approvePending(a.dataset.approve);
+    const f = e.target.closest("[data-fix]");
+    if (f) {
+      const pend = await Pending.get(f.dataset.fix);
+      if (!pend) return;
+      resetForm();
+      approvingPending = pend;
+      $("fBarcode").value = pend.barcode || "";
+      $("fName").value = pend.name;
+      setRadio("fUnit", pend.unit === "Kg" ? "Kg" : "U");
+      setMoneyInput($("fCost"), pend.cost);
+      setMoneyInput($("fPrice"), pend.price);
+      setMoneyInput($("fWholesale"), pend.wholesale || null);
+      setMoneyInput($("fPackValue"), pend.packValue || null);
+      updateUnitLabels();
+      $("editBannerText").textContent = `Producto nuevo de ${pend.by || "un trabajador"}: corrígelo si hace falta y guárdalo para aprobarlo`;
+      $("editBanner").hidden = false;
+      $("saveBtn").textContent = "Aprobar y guardar";
+      showView("registrar");
+      return;
+    }
+    const r = e.target.closest("[data-reject]");
+    if (r) {
+      const pend = await Pending.get(r.dataset.reject);
+      if (!pend) return;
+      const rows = (await Inventory.all()).filter((x) => x.barcode === pend.id);
+      const ok = await confirmDialog(`¿Rechazar "${pend.name}"?${rows.length ? " También se quitará del inventario lo que contaron de este producto." : ""}`, "Rechazar");
+      if (!ok) return;
+      for (const x of rows) await Inventory.del(x.id);
+      await Pending.del(pend.id);
+      schedulePush();
+      renderPending();
+      renderInventory();
+      toast("Producto rechazado", "ok");
+    }
+  });
+
+
+  // ---------------------------------------------------------------------------
   // Inicio
   // ---------------------------------------------------------------------------
   // Botón "atrás" de Android: cierra ventanas abiertas o vuelve a la primera pestaña
@@ -1673,6 +2057,7 @@
     if (!$("scanner").hidden) { closeScanner(); return true; }
     if (!$("confirm").hidden) { $("confirmNo").click(); return true; }
     if (!$("photoView").hidden) { $("photoView").hidden = true; return true; }
+    if (!$("qrSheet").hidden) { $("qrSheet").hidden = true; return true; }
     if (importState) { importState = null; renderImportPreview(); return true; }
     if (currentView !== "registrar") { showView("registrar"); return true; }
     return false;
@@ -1682,6 +2067,8 @@
   updateUnitLabels();
   updateInvUnitUI();
   renderInventory();
+  renderPending();
+  initSync();
   // Optimizar en segundo plano las fotos guardadas con la versión anterior
   setTimeout(() => optimizePhotos(false), 2000);
   if (!isAndroidApp && "serviceWorker" in navigator && location.protocol !== "file:") {

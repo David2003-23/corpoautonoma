@@ -45,7 +45,9 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class MainActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
-    private static final String START_URL = "https://" + HOST + "/index.html";
+    /** La app del trabajador (otro paquete) usa la misma base con otra pantalla. */
+    private String startPage() { return isWorker() ? "/worker.html" : "/index.html"; }
+    private boolean isWorker() { return getPackageName().endsWith(".trabajador"); }
 
     private static final int REQ_PERM_WEBCAM = 1;
     private static final int REQ_PERM_PHOTO = 2;
@@ -70,6 +72,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        FilesProvider.AUTHORITY = getPackageName() + ".files";
         int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         if (Build.VERSION.SDK_INT >= 26) flags |= 0x00000010; // SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         getWindow().getDecorView().setSystemUiVisibility(flags);
@@ -88,12 +91,43 @@ public class MainActivity extends Activity {
         s.setUserAgentString(s.getUserAgentString() + " InventarioApp/1.0");
 
         web.addJavascriptInterface(new Bridge(), "AndroidApp");
+        web.addJavascriptInterface(new SyncBridge(), "AndroidSync");
         web.setWebViewClient(new AssetClient());
         web.setWebChromeClient(new Chrome());
 
         cleanOldFiles();
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
-        else web.loadUrl(START_URL);
+        else web.loadUrl("https://" + HOST + startPage());
+
+        if (!isWorker() && SyncServer.get(this).isEnabled()) SyncService.start(this);
+    }
+
+    /** Avisa a la app web cuando llegan trabajadores o datos nuevos. */
+    private final Runnable syncChanged = new Runnable() {
+        @Override public void run() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    web.evaluateJavascript("window.__syncChanged && window.__syncChanged()", null);
+                }
+            });
+        }
+    };
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!isWorker()) {
+            SyncServer.listeners.add(syncChanged);
+            syncChanged.run();
+        } else {
+            web.evaluateJavascript("window.__resume && window.__resume()", null);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        SyncServer.listeners.remove(syncChanged);
+        super.onPause();
     }
 
     @Override
@@ -118,7 +152,7 @@ public class MainActivity extends Activity {
             Uri u = req.getUrl();
             if (!HOST.equals(u.getHost())) return null;
             String path = u.getPath();
-            if (path == null || path.equals("/") || path.isEmpty()) path = "/index.html";
+            if (path == null || path.equals("/") || path.isEmpty()) path = startPage();
             Map<String, String> headers = new HashMap<String, String>();
             headers.put("Cache-Control", "no-cache");
             headers.put("Access-Control-Allow-Origin", "*");
@@ -283,6 +317,161 @@ public class MainActivity extends Activity {
                 }
             });
         }
+    }
+
+    // ------------------------------------- conexión con trabajadores (principal)
+    private class SyncBridge {
+        @JavascriptInterface public String syncStatus() {
+            try {
+                JSONObject o = new JSONObject(SyncServer.get(MainActivity.this).status());
+                o.put("batteryOk", batteryOk());
+                return o.toString();
+            } catch (Exception e) { return "{}"; }
+        }
+
+        @JavascriptInterface public void syncSetEnabled(boolean on) {
+            SyncServer.get(MainActivity.this).setEnabled(on);
+            if (on) {
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, 20);
+                }
+                SyncService.start(MainActivity.this);
+            } else {
+                SyncService.stop(MainActivity.this);
+            }
+        }
+
+        @JavascriptInterface public void syncSetCatalog(String products, String pending) {
+            SyncServer.get(MainActivity.this).setCatalog(products, pending);
+        }
+
+        @JavascriptInterface public String syncTakeEvents() { return SyncServer.get(MainActivity.this).takeEvents(); }
+
+        @JavascriptInterface public void syncAck(String ids) { SyncServer.get(MainActivity.this).ack(ids); }
+
+        @JavascriptInterface public void syncSetRole(String id, String role) { SyncServer.get(MainActivity.this).setRole(id, role); }
+
+        @JavascriptInterface public void syncRemoveDevice(String id) { SyncServer.get(MainActivity.this).removeDevice(id); }
+
+        @JavascriptInterface public void syncNewKey() { SyncServer.get(MainActivity.this).newKey(); }
+
+        @JavascriptInterface public void syncAskBattery() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        startActivity(new Intent("android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", Uri.parse("package:" + getPackageName())));
+                    } catch (Exception e) {
+                        try { startActivity(new Intent("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS")); } catch (Exception ignored) { }
+                    }
+                }
+            });
+        }
+
+        // ----------------------------------------------- red (trabajador)
+        @JavascriptInterface public void http(final String id, final String method, final String url, final String token, final String body) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    int status = 0;
+                    String text = "";
+                    java.net.HttpURLConnection c = null;
+                    try {
+                        c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                        c.setConnectTimeout(4000);
+                        c.setReadTimeout(20000);
+                        c.setRequestMethod(method);
+                        c.setUseCaches(false);
+                        if (token != null && !token.isEmpty()) c.setRequestProperty("X-Token", token);
+                        if (body != null && !body.isEmpty()) {
+                            c.setDoOutput(true);
+                            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                            OutputStream os = c.getOutputStream();
+                            os.write(body.getBytes("UTF-8"));
+                            os.close();
+                        }
+                        status = c.getResponseCode();
+                        InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
+                        if (in != null) {
+                            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+                            byte[] buf = new byte[32 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+                            in.close();
+                            text = b.toString("UTF-8");
+                        }
+                    } catch (Exception e) {
+                        status = 0;
+                    } finally {
+                        if (c != null) c.disconnect();
+                    }
+                    httpResults.put(id, text);
+                    final String js = "window.__httpDone && window.__httpDone(" + JSONObject.quote(id) + "," + status + ")";
+                    runOnUiThread(new Runnable() { @Override public void run() { web.evaluateJavascript(js, null); } });
+                }
+            }).start();
+        }
+
+        @JavascriptInterface public String httpTake(String id) {
+            String t = httpResults.remove(id);
+            return t == null ? "" : t;
+        }
+
+        /** Busca el celular principal en el WiFi (por si cambió de dirección). */
+        @JavascriptInterface public void discover(final String id, final String sid) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String found = "";
+                    java.net.DatagramSocket sock = null;
+                    try {
+                        sock = new java.net.DatagramSocket();
+                        sock.setBroadcast(true);
+                        sock.setSoTimeout(700);
+                        byte[] ask = (SyncServer.DISCOVER_ASK + sid).getBytes("UTF-8");
+                        java.util.List<java.net.InetAddress> targets = new java.util.ArrayList<java.net.InetAddress>();
+                        targets.add(java.net.InetAddress.getByName("255.255.255.255"));
+                        for (java.net.NetworkInterface ni : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                            if (!ni.isUp() || ni.isLoopback()) continue;
+                            for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                                if (ia.getBroadcast() != null) targets.add(ia.getBroadcast());
+                            }
+                        }
+                        byte[] buf = new byte[256];
+                        for (int round = 0; round < 3 && found.isEmpty(); round++) {
+                            for (java.net.InetAddress t : targets) {
+                                try { sock.send(new java.net.DatagramPacket(ask, ask.length, t, SyncServer.DISCOVERY_PORT)); } catch (Exception ignored) { }
+                            }
+                            long until = System.currentTimeMillis() + 700;
+                            while (System.currentTimeMillis() < until) {
+                                try {
+                                    java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                                    sock.receive(p);
+                                    String msg = new String(p.getData(), 0, p.getLength(), "UTF-8");
+                                    if (msg.startsWith(SyncServer.DISCOVER_ANSWER + sid + " ")) {
+                                        found = p.getAddress().getHostAddress() + ":" + msg.substring(msg.lastIndexOf(' ') + 1).trim();
+                                        break;
+                                    }
+                                } catch (java.net.SocketTimeoutException e) { break; }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (sock != null) sock.close();
+                    }
+                    final String js = "window.__discoverDone && window.__discoverDone(" + JSONObject.quote(id) + "," + JSONObject.quote(found) + ")";
+                    runOnUiThread(new Runnable() { @Override public void run() { web.evaluateJavascript(js, null); } });
+                }
+            }).start();
+        }
+
+        @JavascriptInterface public String deviceModel() { return Build.MANUFACTURER + " " + Build.MODEL; }
+    }
+
+    private final Map<String, String> httpResults = new ConcurrentHashMap<String, String>();
+
+    private boolean batteryOk() {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            return pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception e) { return true; }
     }
 
     /** Copia el archivo terminado a Descargas y luego lo abre o lo comparte. */

@@ -17,7 +17,8 @@ import java.io.FileNotFoundException;
  * URI: content://com.corpoautonoma.inventario.files/<nombre-de-archivo>
  */
 public class FilesProvider extends ContentProvider {
-    static final String AUTHORITY = "com.corpoautonoma.inventario.files";
+    /** Se ajusta al paquete de cada app (principal o trabajador) al iniciar. */
+    static String AUTHORITY = "com.corpoautonoma.inventario.files";
 
     static Uri uriFor(File f) {
         return Uri.parse("content://" + AUTHORITY + "/" + Uri.encode(f.getName()));
