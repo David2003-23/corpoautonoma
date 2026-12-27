@@ -536,7 +536,7 @@
   }
   function clearResult() { shown = null; editing = false; $("queryResult").innerHTML = ""; }
 
-  function runQuery(text) {
+  async function runQuery(text) {
     closeSuggest();
     editing = false;
     const r = resolveTyped(text);
@@ -545,7 +545,16 @@
     clearResult();
     if (!catalog.version && !getIndex().length) return toast("Aún no se han recibido los productos del celular principal", "err");
     if (r.status === "many") return toast("Hay varios productos con ese nombre, elige uno de la lista");
-    toast(r.status === "noname" ? `No hay ningún producto llamado “${text}”` : `El código ${text} no está registrado`, "err");
+    // Ofrecer pedir que lo agreguen (queda pendiente hasta que el dueño lo apruebe)
+    const isName = r.status === "noname";
+    const ok = await confirmDialog(
+      isName ? `No hay ningún producto llamado “${text}”. ¿Quieres registrarlo? Le llegará al dueño para que lo apruebe.`
+        : `El código ${text} no está registrado. ¿Quieres registrarlo? Le llegará al dueño para que lo apruebe.`,
+      "Registrar");
+    if (!ok) return;
+    $("qBarcode").value = "";
+    showView("inventario");
+    openNewForm(isName ? "" : text, isName ? text : "");
   }
   onCodeEntered($("qBarcode"), runQuery);
   attachSearch($("qBarcode"), (p) => { $("qBarcode").value = p.name; editing = false; showProduct(p); });
@@ -670,14 +679,15 @@
     const barcode = cleanCode($("nBarcode").value);
     const name = $("nName").value.trim();
     const qty = parseQty($("nQty").value);
-    const checks = [[$("nName"), !!name], [$("nCost"), $("nCost").value.trim() !== ""], [$("nPrice"), $("nPrice").value.trim() !== ""], [$("nQty"), qty > 0]];
+    const qtyText = $("nQty").value.trim();
+    const checks = [[$("nName"), !!name], [$("nCost"), $("nCost").value.trim() !== ""], [$("nPrice"), $("nPrice").value.trim() !== ""], [$("nQty"), !qtyText || qty > 0]];
     let bad = null;
     checks.forEach(([el, ok]) => { el.classList.toggle("invalid", !ok); if (!ok && !bad) bad = el; });
     if (bad) { bad.focus(); return toast("Completa los campos marcados", "err"); }
     if (barcode && findByCode(barcode)) { $("nBarcode").classList.add("invalid"); return toast("Ya existe un producto con ese código", "err"); }
     const unitQty = getRadio("nQtyUnit");
     const pack = parseMoney($("nPack").value) || null;
-    if (unitQty === "Paq" && !pack) { $("nPack").classList.add("invalid"); $("nPack").focus(); return toast("Para contar por paquete escribe el valor por paquete", "err"); }
+    if (qty && unitQty === "Paq" && !pack) { $("nPack").classList.add("invalid"); $("nPack").focus(); return toast("Para contar por paquete escribe el valor por paquete", "err"); }
     const prod = {
       id: `P-${conn?.id || "x"}-${uid()}`, barcode, name, unit: getRadio("nUnit"),
       cost: parseMoney($("nCost").value), price: parseMoney($("nPrice").value),
@@ -688,8 +698,12 @@
     catalog.pending = (catalog.pending || []).concat([prod]);
     index = null;
     saveCatalog();
-    addCount({ ...prod, pend: true }, qty, unitQty);
-    toast(`Producto agregado: ${name} (por aprobar)`, "ok");
+    if (qty) {
+      addCount({ ...prod, pend: true }, qty, unitQty);
+      toast(`Producto agregado: ${name} (por aprobar)`, "ok");
+    } else {
+      toast(`Solicitud enviada: ${name} (por aprobar)`, "ok");
+    }
     closeNewForm();
     $("iBarcode").focus();
   });
